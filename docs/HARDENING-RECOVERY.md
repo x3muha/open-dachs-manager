@@ -12,12 +12,30 @@ fall back to cookies. Client helpers already send the request guard.
 
 Preserve the original Host through a reverse proxy. If the proxy rewrites Host,
 configure root-owned OPEN_DACHS_PUBLIC_ORIGIN=https://tools.example (origin only,
-no /dachs suffix). This pins the exact external origin and sets Secure cookies.
-The configured base path remains independent, e.g. /dachs. Untrusted Forwarded
-headers do not establish an origin. Direct HTTP remains supported for isolated
-local networks, but it does not encrypt passwords/cookies: use TLS at the proxy
-for any untrusted network. Do not expose the loopback bypass listener through a
-proxy. Its exact 127.0.0.1 Host/Origin and no-forwarding requirements remain.
+no /dachs suffix). This pins the exact external origin and sets Secure cookies;
+direct http://ip:8084 logins then fail by design. The configured base path
+remains independent, e.g. /dachs. Forwarded headers are ignored by default and
+never establish an origin on their own.
+
+Optional proxy trust: root-owned OPEN_DACHS_TRUSTED_PROXIES=<proxy address[,CIDR]>
+(empty = off). Only a TCP peer on that list may supply X-Forwarded-For (rightmost
+untrusted hop is the client; malformed, oversized or >16-hop values fall back to
+the proxy address) and X-Forwarded-Proto (http/https only). Wildcards, /0 and
+networks wider than /16 (IPv4) or /48 (IPv6) are rejected at startup (the latter
+only with OPEN_DACHS_TRUSTED_PROXIES_ALLOW_BROAD=1). Without PUBLIC_ORIGIN the
+Origin must then equal <effective scheme>://Host and the Secure cookie flag
+follows the effective scheme, so direct http and proxied https work side by
+side (the direct path stays cleartext on the LAN; firewall it if undesired).
+Through a trusted peer /healthz answers only {"ok": ...}. Login throttling counts
+failures per effective client (IPv6 per /64, per user+IP with exponential
+backoff, a global brake and a soft per-account limit that only affects unknown
+IPs); without trusted proxies the proxy address is the client.
+
+Direct HTTP remains supported for isolated local networks, but it does not
+encrypt passwords/cookies: use TLS at the proxy for any untrusted network. Do
+not expose the loopback bypass listener through a proxy. It never evaluates
+Forwarded headers, never receives a trust list, and keeps its exact 127.0.0.1
+Host/Origin and no-forwarding requirements.
 
 The optional local-admin listener intentionally retains full local account/token
 administration. A person/process with that local trust can create persistent

@@ -140,6 +140,14 @@ Dienst weiter auf `0.0.0.0:8084`. Entfernt der Proxy den Präfix bereits vor
 dem Weiterleiten, bleibt der Base Path leer. Der Healthcheck lautet dann
 weiter `/healthz`.
 
+Hinter einem TLS-Proxy (z. B. Nginx Proxy Manager) trägt man dessen Adresse in
+`/etc/open-dachs-manager/open-dachs-manager.env` ein:
+`OPEN_DACHS_TRUSTED_PROXIES=192.0.2.10`. Dann wertet ODM von genau dieser
+Gegenstelle `X-Forwarded-For`/`X-Forwarded-Proto` aus (Login-Schutz pro echtem
+Client, `Secure`-Cookie unter `https`), und `http://<ip>:8084` im LAN
+funktioniert parallel. `OPEN_DACHS_PUBLIC_ORIGIN` ist dafür nicht nötig. Details
+und Grenzen: [OPERATIONS.md](OPERATIONS.md#betrieb-hinter-einem-reverse-proxy-nginx-proxy-manager).
+
 Der optionale lokale Benutzer besitzt einen getrennten Listener auf
 `127.0.0.1:<Port>`. Ein Reverse Proxy darf ausschließlich den normalen
 Web-Port 8084 als Upstream verwenden und niemals auf diesen Loopback-Port

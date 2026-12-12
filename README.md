@@ -308,7 +308,8 @@ sudo ./install.sh \
 
 Für einen Reverse-Proxy-Subpfad lässt sich zusätzlich beispielsweise
 `--base-path /dachs` setzen. Ohne diese Option bleibt die bisherige Root-URL
-unverändert.
+unverändert. Hinter einem TLS-Proxy trägt `OPEN_DACHS_TRUSTED_PROXIES` dessen
+Adresse für Client-IP und Schema ein (siehe `docs/OPERATIONS.md`).
 
 Der Installer richtet einen eigenen Systembenutzer, eine isolierte
 Python-Umgebung, geschützte Konfiguration, lokales Datenverzeichnis und zwei

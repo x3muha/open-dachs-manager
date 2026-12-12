@@ -103,6 +103,104 @@ sudo journalctl \
   -u open-dachs-manager-web.service -f
 ```
 
+## Betrieb hinter einem Reverse Proxy (Nginx Proxy Manager)
+
+ODM kann gleichzeitig direkt im LAN (`http://<ip>:8084`) und über einen
+TLS-terminierenden Reverse Proxy (z. B. Nginx Proxy Manager, NPM) erreichbar
+sein. Ohne Konfiguration verhält sich ODM unverändert: `X-Forwarded-*` wird
+nie ausgewertet, jede Anfrage gilt als von der TCP-Gegenstelle stammend. Hinter
+einem Proxy sieht ODM dann nur die Proxy-Adresse; der Login-Schutz zählt alle
+Internetnutzer gemeinsam. Mit konfiguriertem Proxy gilt pro echtem Client:
+
+```bash
+# /etc/open-dachs-manager/open-dachs-manager.env  (root:root, 0600)
+OPEN_DACHS_TRUSTED_PROXIES=192.0.2.10
+```
+
+Danach `systemctl restart open-dachs-manager-web.service`. Erlaubt sind
+kommagetrennt einzelne IPv4/IPv6-Adressen oder CIDR-Netze
+(`192.0.2.10,198.51.100.0/24,2001:db8::10`). Leer oder nicht gesetzt = aus.
+Ungültige Einträge, Platzhalter und `0.0.0.0/0`/`::/0` brechen den Start mit
+`Konfigurationsfehler` ab (Exit 2). Netze größer als /16 (IPv4) bzw. /48 (IPv6)
+werden nur mit `OPEN_DACHS_TRUSTED_PROXIES_ALLOW_BROAD=1` akzeptiert.
+**Nur die tatsächliche Proxy-Adresse eintragen**: Jede dort eingetragene
+Gegenstelle darf die Client-Adresse beliebig behaupten.
+
+Was ODM nur von einer eingetragenen Gegenstelle auswertet:
+
+- `X-Forwarded-For`: von rechts, jeder vertraute Hop wird übersprungen, die
+  erste nicht vertraute Adresse ist der Client; Einträge links davon sind vom
+  Client frei erfunden und werden ignoriert. Ungültige, zu lange (> 1024 Zeichen,
+  > 16 Hops) oder unlesbare Einträge in der vertrauten Kette werden verworfen, dann gilt die
+  Proxy-Adresse. Mehrere `X-Forwarded-For`-Header werden wie ein Header
+  behandelt.
+- `X-Forwarded-Proto`: nur `http`/`https`, sonst gilt `http`.
+
+Von jeder anderen Gegenstelle (Direktzugriff im LAN, Fremdgeräte) werden alle
+Forwarded-Header ignoriert. Der Loopback-Bedienplatz-Listener
+(`127.0.0.1`, `localhost-override`) wertet sie **nie** aus – dort werden sie
+weiterhin mit HTTP 403 abgelehnt. Den Proxy niemals auf diesen Port zeigen
+lassen; als Upstream dient ausschließlich der normale Port 8084.
+
+Folgen mit konfigurierten Proxys:
+
+- **Login-Schutz pro Client:** Fehlversuche werden je echter Client-IP gezählt
+  (IPv6 je /64). Ein Angreifer sperrt weder andere Nutzer noch den
+  Kontoinhaber (Details unten). Ohne `OPEN_DACHS_TRUSTED_PROXIES` ist die
+  Proxy-Adresse der „Client“; der Schutz ist dann höchstens so gut wie
+  bisher, wirkt aber nicht pro Internetnutzer.
+- **Origin/Cookie:** Ist `OPEN_DACHS_PUBLIC_ORIGIN` **nicht** gesetzt, muss der
+  `Origin` bei ändernden Anfragen `<Schema>://<Host>` entsprechen. Das Schema
+  stammt bei vertrauter Gegenstelle aus `X-Forwarded-Proto`, sonst ist es
+  `http`. So funktionieren `http://<ip>:8084` (LAN) und
+  `https://<domain>` (Proxy) gleichzeitig. Das Session-Cookie erhält
+  `Secure` nur bei `https` (vertraute Gegenstelle mit `X-Forwarded-Proto:
+  https`). Der Direktzugriff per `http://<ip>:8084` bleibt Klartext im LAN;
+  wer das nicht will, sperrt Port 8084 per Firewall auf den Proxy.
+  Ist `OPEN_DACHS_PUBLIC_ORIGIN` gesetzt, gilt unverändert die strenge
+  Festlegung auf genau diesen Origin (Secure-Cookie bei `https://`); der
+  LAN-Direktzugriff per `http://<ip>` kann sich dann nicht mehr anmelden.
+- **`/healthz`:** Über eine vertraute Gegenstelle antwortet `GET /healthz`
+  nur `{"ok": true}`, `?deep=1` nur `{"ok": true|false}` mit HTTP 200/503 –
+  ohne Version, Pfade und Serialdetails. Direktzugriff (LAN/lokal) bleibt wie
+  im Abschnitt „Healthcheck“ beschrieben. Es ist keine weitere Einstellung nötig.
+
+### Nginx Proxy Manager
+
+NPM (openresty) reicht `Host` durch und setzt `X-Forwarded-For`
+(`$proxy_add_x_forwarded_for`), `X-Forwarded-Proto` (`$scheme`) sowie
+`X-Real-IP` standardmäßig; zusätzliche Einträge unter „Advanced“ sind nicht
+nötig. Empfohlen im Proxy-Host: Forward-Ziel `http://<ODM-IP>:8084`,
+„Force SSL“ und HSTS aktiv, „Websockets Support“ ist nicht erforderlich. Diese
+Beschreibung wurde nicht gegen eine echte NPM-Instanz getestet; ob Header
+tatsächlich ankommen, zeigt das Journal: ein abgelehnter Request (z. B. HTTP 403
+wegen falschem Origin) oder ein gesperrter Login erscheint mit
+`client=<echte Client-IP>` statt der Proxy-Adresse. Als Zusatzschutz außerhalb von ODM empfehlen sich eine NPM Access
+List (IP-Beschränkung/Basic Auth), ein VPN oder ein vorgeschalteter
+Zwei-Faktor-Dienst; ODM selbst bietet keine Zwei-Faktor-Anmeldung.
+
+### Login-Schutz
+
+Nur **Fehlversuche** zählen, jeweils vor der Passwortprüfung (PBKDF2):
+
+| Schlüssel | Grenze | Wirkung |
+| --- | --- | --- |
+| IP | 10 Fehlversuche / 60 s | HTTP 429 für diese IP |
+| Benutzer + IP | 5 Fehlversuche / 60 s | Sperre 60 s, dann 120 s, 240 s … max. 900 s |
+| global | 200 Fehlversuche / 60 s | Notbremse, nur für unbekannte Clients |
+| Benutzer (alle IPs) | 60 Fehlversuche / 10 min | sperrt nur unbekannte IPs |
+
+„Bekannt“ ist ein Benutzer mit einer IP, von der er sich in den letzten
+30 Tagen erfolgreich angemeldet hat (gespeichert als Hash in
+`/var/lib/open-dachs-manager/login_known_clients.json`, keine Adressen).
+Bekannte Clients unterliegen weiter den IP- und Benutzer+IP-Grenzen, werden
+aber von globaler Notbremse und Konto-Sperre nicht getroffen. Gesperrte
+Anfragen liefern HTTP 429 mit deutscher Meldung und `Retry-After`; das Journal
+(INFO) nennt Grund, Client-IP und einen 8-stelligen Hash des Benutzernamens.
+Grenzen: Ein verteilter Angriff mit vielen IPs kann Konto-Sperren für
+*unbekannte* IPs auslösen (z. B. Anmeldung vom neuen Handy während eines
+Angriffs); lokaler Bedienplatz und bekannte Heim-/Büro-IPs bleiben nutzbar.
+
 ## Zustandsprüfung
 
 ```bash
@@ -119,7 +217,8 @@ melden.
 `GET /healthz` (ohne Login, unter Base Path z. B. `/dachs/healthz`) meldet nur
 die Lebendigkeit des Webprozesses: immer HTTP 200 mit `ok: true`, dazu
 `serial_health` (`healthy`, `stale`, `error` oder `disabled`). Dieses Verhalten
-bleibt kompatibel und taugt als Liveness-Probe.
+bleibt kompatibel und taugt als Liveness-Probe. Über einen vertrauten Proxy
+(`OPEN_DACHS_TRUSTED_PROXIES`) liefert er nur `{"ok": true}`; siehe oben.
 
 `GET /healthz?deep=1` ist die Readiness-Variante für Überwachung und
 Alarmierung: HTTP 200 mit `ok: true` nur, wenn `serial_health.status` gleich

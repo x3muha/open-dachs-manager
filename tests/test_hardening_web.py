@@ -91,10 +91,13 @@ class HardeningWebTests(unittest.TestCase):
 
     def test_rate_limit_dummy_hash_and_bounded_sessions(self):
         with mock.patch('open_dachs_manager.web._check_password', return_value=False) as check:
-            for _ in range(10): self.assertIsNone(self.app.login('missing', 'secret', peer='one'))
+            # Failure-only limits: 5 failures per user+peer pair, 10 per peer.
+            for _ in range(5): self.assertIsNone(self.app.login('missing', 'secret', peer='one'))
             with self.assertRaises(LoginRateLimitError): self.app.login('missing', 'secret', peer='one')
+            for i in range(5): self.assertIsNone(self.app.login('missing%d' % i, 'secret', peer='one'))
+            with self.assertRaises(LoginRateLimitError): self.app.login('another', 'secret', peer='one')
             self.assertEqual(check.call_count, 10)
-        self.app.login_attempts.clear()
+        self.app.login_guard.reset()
         for i in range(10): self.app.login('admin', 'AdminPasswort123', peer=str(i))
         self.assertEqual(len(self.app.sessions), 8)
         self.app.sessions['expired'] = ('admin', 'admin', 0, 0)

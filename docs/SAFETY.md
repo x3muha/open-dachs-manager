@@ -448,6 +448,11 @@ HTTPS-Reverse-Proxy. Den Standardport nicht direkt ins Internet weiterleiten.
 Anfangspasswörter sofort ändern und `/var/lib/open-dachs-manager` als
 vertrauliche Betriebsinformation schützen.
 
+Hinter einem Proxy bleiben `X-Forwarded-*`-Header standardmäßig wirkungslos.
+Erst `OPEN_DACHS_TRUSTED_PROXIES` (nur konkrete Proxy-Adresse, kein `0.0.0.0/0`)
+macht sie für genau diese Gegenstelle maßgeblich; der Loopback-Bedienplatz
+wertet sie nie aus. Siehe [OPERATIONS.md](OPERATIONS.md).
+
 ### Optionaler lokaler Bedienplatz
 
 Der Login-Override wird niemals aus Quell-IP- oder Proxy-Headern abgeleitet.

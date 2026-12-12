@@ -73,7 +73,7 @@ MUTABLE_FILES = (
     "controller_clock_sync_state.json", "runtime_auto_reset.json", "runtime_auto_reset_state.json",
     "update-settings.json", "update-state.json", "diagnosis_250h_cache.json",
     "dashboard-cleanup-v1.done", "phase6_verify.json", "servicecodes_de.properties",
-    "serial_reconnect_state.json",
+    "serial_reconnect_state.json", "login_known_clients.json",
 )
 MUTABLE_DIRS = ("secrets", "backup-archive", "restore-preimages", "phase6-verify")
 

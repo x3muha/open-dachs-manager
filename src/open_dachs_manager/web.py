@@ -32,6 +32,7 @@ import socket
 import select
 import sqlite3
 import stat
+import sys
 import subprocess
 import tempfile
 import threading
@@ -41,6 +42,8 @@ import zlib
 from zoneinfo import ZoneInfo
 
 from .history_extrema import HistoryExtrema, HistoryIncomplete, HistoryBusy, HistoryCancelled
+from .login_guard import LoginGuard, LoginRateLimitError, short_user_hash
+from .proxy_trust import ClientContext, ProxyTrust, ProxyTrustConfigError, ip_bucket
 from . import __version__
 from .diagnosis_250h import Diagnosis250hCache, build_250h_diagnosis
 from .display_status import (
@@ -4588,10 +4591,6 @@ class DachsStore:
         """
         return 0
 
-class LoginRateLimitError(ValueError):
-    pass
-
-
 def _user_transaction(method):
     @wraps(method)
     def locked(self, *args, **kwargs):
@@ -4629,7 +4628,10 @@ class DachsWebApp:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.users_lock = threading.RLock()
-        self.login_attempts = collections.OrderedDict()
+        self.login_guard = LoginGuard(
+            known_path=self.data_dir / "login_known_clients.json",
+            writer=_atomic_private_text,
+        )
         self.login_audit = collections.deque(maxlen=256)
         self._dummy_password = _hash_password(secrets.token_urlsafe(32))
         self.users_path, credentials = init_users(self.data_dir)
@@ -6336,27 +6338,28 @@ class DachsWebApp:
 
     @_user_transaction
     def login(self, username: str, password: str, *, peer: str = "internal") -> tuple[str, str] | None:
-        now = time.monotonic()
         # Admission precedes PBKDF2 and is serialized across both listeners.
-        keys = ("global", "peer:" + peer[:128], "user:" + username[:128].casefold())
-        for key in keys:
-            attempts = [stamp for stamp in self.login_attempts.get(key, []) if now - stamp < 60]
-            self.login_attempts[key] = attempts
-            self.login_attempts.move_to_end(key)
-            if len(attempts) >= (40 if key == "global" else 10):
-                raise LoginRateLimitError("Zu viele Anmeldeversuche; nach 60 Sekunden erneut versuchen")
-        for key in keys:
-            self.login_attempts[key].append(now)
-        while len(self.login_attempts) > 1024:
-            self.login_attempts.popitem(last=False)
+        # ``peer`` is the effective client address (see ``proxy_trust``).
+        bucket = ip_bucket(peer)
+        try:
+            self.login_guard.check(username, bucket)
+        except LoginRateLimitError as exc:
+            if self.login_guard.should_log(f"{exc.reason}|{bucket}|{short_user_hash(username)}"):
+                LOG.info(
+                    "login blocked reason=%s client=%s user=%s retry=%ds",
+                    exc.reason, str(peer)[:64], short_user_hash(username), exc.retry_after,
+                )
+            raise
         user = next((item for item in self._load_users() if item.get("username") == username), None)
         salt, digest = (user.get("salt", ""), user.get("digest", "")) if user else self._dummy_password
         valid = _check_password(password, salt, digest)
         allowed = bool(valid and user and user.get("enabled", True) and username.casefold() != LOCAL_ACCESS_PRINCIPAL.casefold())
         # Bounded audit excludes credentials and attacker-controlled text.
-        self.login_audit.append({"at": _now(), "success": allowed})
+        self.login_audit.append({"at": _now(), "success": allowed, "client": str(peer)[:64]})
         if not allowed:
+            self.login_guard.record_failure(username, bucket)
             return None
+        self.login_guard.record_success(username, bucket)
         token = secrets.token_urlsafe(32)
         with self.state_lock:
             self._prune_sessions_locked()
@@ -11794,6 +11797,18 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
         port = int(self.server.server_address[1])  # type: ignore[attr-defined]
         return _local_access_origin(port)
 
+    @property
+    def client(self) -> ClientContext:
+        """Effective client IP/scheme of this request (proxy headers only if trusted)."""
+        context = self.__dict__.get("_client_context")
+        if context is None:
+            # The loopback operator listener never carries a trust list.
+            trust = None if self.local_access else getattr(self.server, "trusted_proxies", None)
+            if trust is None:
+                trust = ProxyTrust()
+            context = self._client_context = trust.resolve(self.client_address[0], self.headers)
+        return context
+
     def _route_path(self, path: str) -> str | None:
         if not self.base_path:
             return path
@@ -11806,6 +11821,7 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
         return
 
     def parse_request(self):
+        self._client_context = None
         ok = super().parse_request()
         self._req_t0 = time.monotonic()
         return ok
@@ -11819,7 +11835,7 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
             path = str(self.path).split("?", 1)[0]
             agent = str(self.headers.get("User-Agent", ""))
             kind = "mobile" if "Mobile" in agent else "desktop" if agent else "none"
-            client = f"{self.client_address[0]}/{kind}/{zlib.crc32(agent.encode()) & 0xFFFF:04x}"
+            client = f"{self.client.ip}/{kind}/{zlib.crc32(agent.encode()) & 0xFFFF:04x}"
             status = int(code) if str(code).isdigit() else 0
             if path.endswith("/api/live") and status == 200:
                 gap = note_live_poll(client, now)
@@ -11923,11 +11939,18 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         origin = urlparse(origins[0])
         configured = getattr(self.server, "public_origin", "")
-        valid = (origins[0] == configured) if configured else (
-            origin.scheme in {"http", "https"} and origin.netloc == hosts[0]
-            and not origin.path and not origin.query and not origin.fragment
-            and origin.username is None and origin.password is None
-        )
+        if configured:
+            valid = origins[0] == configured
+        else:
+            valid = (
+                origin.scheme in {"http", "https"} and origin.netloc == hosts[0]
+                and not origin.path and not origin.query and not origin.fragment
+                and origin.username is None and origin.password is None
+            )
+            if valid and getattr(self.server, "trusted_proxies", None):
+                # Proxy support is configured: the scheme must match what the
+                # client really used (trusted X-Forwarded-Proto, else plain http).
+                valid = origin.scheme == self.client.scheme
         if not valid or self.headers.get("Sec-Fetch-Site", "same-origin") not in {"same-origin", "none"}:
             self._error(403, "foreign origin is not accepted")
             return False
@@ -11968,11 +11991,17 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
     def _error(self, status: int, message: str):
         self._json({"ok": False, "error": message}, status)
 
+    def _secure_cookie(self) -> bool:
+        configured = getattr(self.server, "public_origin", "")
+        if configured:
+            return configured.startswith("https://")
+        return self.client.scheme == "https"
+
     def _session_cookie(self, token: str, max_age: int) -> str:
         return (
             f"open_dachs_session={token}; Path={self.cookie_path}; Max-Age={max_age}; "
             "HttpOnly; SameSite=Strict"
-            + ("; Secure" if getattr(self.server, "public_origin", "").startswith("https://") else "")
+            + ("; Secure" if self._secure_cookie() else "")
         )
 
     def _require(self, admin: bool = False) -> dict | None:
@@ -12041,10 +12070,17 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._error(404, "not found")
         try:
             if path == "/healthz":
+                # Requests that arrive through a trusted proxy may be public:
+                # answer only with the status, never version/paths/details.
+                public = self.client.via_trusted_proxy
                 if parse_qs(parsed.query).get("deep") == ["1"]:
                     detail = self.app.serial_health_deep()
                     healthy = detail["serial_health"].get("status") == "healthy"
+                    if public:
+                        return self._json({"ok": healthy}, 200 if healthy else 503)
                     return self._json({"ok": healthy, **detail}, 200 if healthy else 503)
+                if public:
+                    return self._json({"ok": True})
                 return self._json({"ok": True, "version": __version__, "base_path": self.base_path,
                                    "serial_health": self.app.serial_health()})
             if path.startswith("/api/v1/"):
@@ -12436,7 +12472,7 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/login":
                 if self.local_access:
                     return self._error(403, "local access does not use password login")
-                result = self.app.login(str(payload.get("username", "")), str(payload.get("password", "")), peer=self.client_address[0])
+                result = self.app.login(str(payload.get("username", "")), str(payload.get("password", "")), peer=self.client.ip)
                 if result is None:
                     return self._error(401, "Benutzername oder Passwort falsch")
                 token, role = result
@@ -12832,7 +12868,11 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(result, status=502 if result.get("error") else 200)
             return self._error(404, "unknown API path")
         except LoginRateLimitError as exc:
-            self._send(429, json.dumps({"ok": False, "error": str(exc)}).encode(), headers={"Retry-After": "60"})
+            self._send(
+                429,
+                json.dumps({"ok": False, "error": str(exc)}).encode(),
+                headers={"Retry-After": str(exc.retry_after)},
+            )
         except TimeoutError:
             self.close_connection = True
             self._error(408, "request timed out")
@@ -12911,6 +12951,7 @@ class DachsHTTPServer(http.server.ThreadingHTTPServer):
         *,
         local_access: bool = False,
         local_role: str = "admin",
+        trusted_proxies: ProxyTrust | None = None,
     ):
         if local_role not in LOCAL_ACCESS_ROLES:
             raise ValueError("local_role must be guest or admin")
@@ -12923,6 +12964,11 @@ class DachsHTTPServer(http.server.ThreadingHTTPServer):
             parsed_origin = urlparse(self.public_origin)
             if parsed_origin.scheme not in {"http", "https"} or not parsed_origin.netloc or parsed_origin.path or parsed_origin.query or parsed_origin.fragment or parsed_origin.username:
                 raise ValueError("OPEN_DACHS_PUBLIC_ORIGIN must be an exact http(s) origin")
+        # Forwarded headers are evaluated only for TCP peers on this list; the
+        # loopback operator listener can never be given one.
+        self.trusted_proxies = ProxyTrust() if local_access else (
+            trusted_proxies if trusted_proxies is not None else ProxyTrust.from_env()
+        )
         self._connections = threading.BoundedSemaphore(32)
         self.dachs_app = app
         self.base_path = normalize_base_path(base_path)
@@ -13152,6 +13198,11 @@ def _health_watchdog(app) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     configure_logging()
+    try:
+        trusted_proxies = ProxyTrust.from_env()
+    except ProxyTrustConfigError as exc:
+        print(f"Open Dachs Manager: Konfigurationsfehler: {exc}", file=sys.stderr, flush=True)
+        return 2
     app = DachsWebApp(
         port=args.serial_port,
         baud=args.baud,
@@ -13164,8 +13215,10 @@ def main(argv: list[str] | None = None) -> int:
         maintenance_live_writes=args.maintenance_live_writes,
     )
     base_path = normalize_base_path(args.base_path)
-    server = DachsHTTPServer((args.host, args.web_port), app, base_path=base_path)
+    server = DachsHTTPServer((args.host, args.web_port), app, base_path=base_path, trusted_proxies=trusted_proxies)
     LOG.info("web start version=%s log_level=%s", __version__, logging.getLevelName(LOG.level))
+    if trusted_proxies:
+        LOG.info("trusted proxies configured count=%d", len(trusted_proxies.networks))
     threading.Thread(target=_health_watchdog, args=(app,), name="health-watchdog", daemon=True).start()
     local_access = LocalAccessManager(
         app,
