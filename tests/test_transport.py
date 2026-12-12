@@ -3,6 +3,7 @@ from collections import deque
 
 from open_dachs_manager.transport import (
     ProtocolError,
+    TransportError,
     SerialSession,
     destination_for_cpu,
     encode_ack,
@@ -104,9 +105,10 @@ class TransportTests(unittest.TestCase):
         session._serial = fake
         config = bytes(range(59))
 
-        response = session.write_block(20, config, packet=0, timeout=0.05, cpu=1)
-
-        self.assertTrue(response.ack.positive)
+        # ACK proves transport receipt, not a complete service response.
+        with self.assertRaisesRegex(TransportError, "data timeout"):
+            session.write_block(20, config, packet=0, timeout=0.05, cpu=1)
+        self.assertTrue(session.uncertain)
         frames = [parse_frame(raw) for raw in fake.writes if raw[0] == 0x02]
         self.assertEqual(len(frames), 2)
         self.assertEqual(frames[0].payload, b"")

@@ -136,7 +136,7 @@ class WriteHardeningHTTPTests(unittest.TestCase):
             headers["Cookie"] = f"open_dachs_session={self.admin_token}"
         if api_token is not None:
             headers["Authorization"] = f"Bearer {api_token}"
-        connection.request("POST", path, body=json.dumps(body), headers=headers)
+        connection.request("POST", path, body=json.dumps(body), headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
         response = connection.getresponse()
         payload = json.loads(response.read().decode("utf-8"))
         status = response.status

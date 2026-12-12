@@ -1,11 +1,12 @@
-# Open Dachs Manager · V3 1.8.20
+# Open Dachs Manager · V3 1.9.0
 
 Lokale Bedienung, Überwachung und Wartungsdokumentation für Dachs-Anlagen mit
 MSR2-Regler – über die optische serielle Schnittstelle und ohne Cloud-Zwang.
 
-> **Projektstatus: Version 1.8.20.** Lesen, Dekodieren, Wartungs-Testmodus und der
-> zentrale Serialworker sind an einer Anlage praktisch erprobt. Ein echter
-> Schreibvorgang erfordert immer die ausdrückliche Schreibfreigabe,
+> **Projektstatus: Version 1.9.0.** Lesen, Dekodieren, der zentrale Serialworker mit
+> Fehlerlatch, Ein/Aus, Entstören und der automatische Zähler-Reset wurden an einer
+> Referenzanlage praktisch erprobt; andere Anlagen, Firmware- und Packstände sind nicht
+> validiert. Ein echter Schreibvorgang erfordert immer die ausdrückliche Schreibfreigabe,
 > Authentifizierung, eine positive Antwort und die anschließende Rückleseprüfung.
 
 Open Dachs Manager ist ein unabhängiges Open-Source-Community-Projekt.
@@ -49,12 +50,11 @@ Weitere Merkmale:
 - Installation und Aktualisierung mit einem Skript
 - integrierter deutscher Klartextkatalog im eigenen Open-Dachs-JSON-Schema;
   aktive Fehler erscheinen zum Beispiel als `SC 163 · Leistung zu klein`
-- manueller Admin-Entstörknopf nur bei aktiver Störung und sicher bestätigtem
-  Stillstand sowie ausdrücklich fachlich freigegebener installationsbezogener
-  Temperatur-/Wiederanlaufpolitik: frische doppelte Zustandslesung,
+- manueller Admin-Entstörknopf nur bei aktiver Störung, mit Bestätigungs-Checkbox
+  (wie die Entstör-Taste am Gerät): frische doppelte Zustandslesung,
   Störereignisbindung, Auth 3, genau eine flüchtige Quittierung, exaktes
-  ACK/Echo, stabiler Servicecode-0-Readback, Auth-0-Cleanup, bestätigungsfestes
-  Einmaltoken, persistenter Neustartschutz und Audit ohne PW4
+  ACK/Echo, stabiler Servicecode-0-Readback, Auth-0-Cleanup, Einmaltoken,
+  persistenter Neustartschutz und Audit ohne PW4
 - getrennte Adminaktionen `Dachs Ein` und `Dachs Aus` für das flüchtige
   Automatikfreigabebit: feste Adresse und Auth 3, doppelte Direktlesung,
   byteerhaltendes Lesen-Ändern-Schreiben, genau ein Telegramm, doppelte exakte
@@ -75,8 +75,9 @@ Enter bestätigen oder Start und Ende mit Datum und Uhrzeit festlegen.
 Temperatur-, Motor-, Motorstatus- und Abgasdiagramm verwenden immer denselben
 Zeitraum; ein mit der Maus gezogener Zoom gilt deshalb gleichzeitig für alle
 vier.
-Helle grüne und rote Hintergründe kennzeichnen anhand der bereits erfassten
-Drehzahl Lauf und Stillstand. Datenlücken bleiben ohne Zustandsfarbe.
+Hellgrüne Hintergründe markieren bestätigten Motorlauf (Block-24-Status 30–35).
+Die ereignistreue Statushistorie ist unabhängig von der Kurvenreduktion;
+Stillstand, andere Phasen und Datenlücken bleiben ohne Hintergrundfarbe.
 Die eigene Block-24-Statusleiste zeigt Aus weiß, Startvorbereitung orange,
 Start/Anlasser rot, Lauf grün und Abschaltroutinen violett. Jeder Statuswechsel
 der im etwa 0,75-sekündigen Lesezyklus beobachtet wird, bleibt unabhängig von
@@ -204,8 +205,8 @@ blockiert.
 
 Für einen direkt am Server betriebenen Touch-Bedienplatz kann dort zusätzlich
 ein lokaler Benutzer aktiviert werden. Er lauscht auf einem frei wählbaren
-Port ausschließlich an `127.0.0.1`; Standard sind Port 80 und die Rolle
-`admin`, die Funktion selbst ist standardmäßig deaktiviert. Der normale
+Port ausschließlich an `127.0.0.1`; Standard sind Port 8085 und die Rolle
+`guest` (Admin nur bewusst), die Funktion selbst ist standardmäßig deaktiviert. Der normale
 Web-Port und jeder Reverse Proxy bleiben loginpflichtig. Der lokale Principal
 ist cookie-los, und `/api/v1/*` verlangt weiterhin einen Bearer-Token.
 

@@ -184,6 +184,7 @@ class UpdateHTTPTests(unittest.TestCase):
 
     def request(self,method,path,token=None,payload=None,guard=True):
         connection=http.client.HTTPConnection(*self.server.server_address,timeout=3); headers={}; body=None
+        headers["Origin"] = "http://%s:%s" % self.server.server_address
         if token: headers["Cookie"]="open_dachs_session="+token
         if payload is not None:
             headers["Content-Type"]="application/json"; body=json.dumps(payload)

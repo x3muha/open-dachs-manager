@@ -40,8 +40,8 @@ class LocalAccessSettingsTests(unittest.TestCase):
         settings = self.app.local_access_settings()
 
         self.assertIs(settings["enabled"], False)
-        self.assertEqual(settings["port"], 80)
-        self.assertEqual(settings["role"], "admin")
+        self.assertEqual(settings["port"], 8085)
+        self.assertEqual(settings["role"], "guest")
 
     def test_settings_are_strictly_validated_and_invalid_updates_are_atomic(self):
         baseline = {"enabled": True, "port": 18085, "role": "guest"}
@@ -233,7 +233,8 @@ class LocalAccessHTTPTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertFalse(settings["enabled"])
-        self.assertEqual(settings["role"], "admin")
+        self.assertEqual(settings["role"], "guest")
+        self.assertEqual(settings["port"], 8085)
 
     def test_local_listener_supplies_synthetic_admin_without_cookie(self):
         server = self.start_server(local_access=True, local_role="admin")
@@ -749,11 +750,11 @@ class LocalAccessUITests(unittest.TestCase):
             "accountControls",
         ):
             self.assertIn(f'id="{element_id}"', index)
-        self.assertIn('value="80"', index)
-        self.assertLess(
-            index.index('<option value="admin" selected>'),
-            index.index('<option value="guest">Gast · nur lesen</option>'),
-        )
+        self.assertIn('value="8085"', index)
+        # Safe default for new installations: guest (read-only) is preselected.
+        self.assertIn('<option value="guest" selected>Gast · nur lesen</option>', index)
+        self.assertNotIn('<option value="admin" selected>', index)
+        self.assertIn("Niemals einen Reverse Proxy auf diesen Port", index)
         self.assertIn('api("/api/settings/local-access")', app)
         self.assertIn('api("/api/settings/local-access", {', app)
         self.assertIn('"X-Open-Dachs-Request": "1"', app)

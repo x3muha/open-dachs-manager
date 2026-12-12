@@ -47,22 +47,12 @@ installiert oder flasht keine Firmware.
 
 ## Manueller Entstörpfad
 
-Der flüchtige Servicecode-Reset ist standardmäßig fail-closed. Die dafür
-verwendeten Stillstands- und Temperaturgrenzen sind keine allgemeine
-Herstellerfreigabe. Erst nach installationsbezogener fachlicher Prüfung darf
-in `/etc/open-dachs-manager/open-dachs-manager.env` bewusst gesetzt werden:
-
-```text
-OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=1
-```
-
-Neue Installationen erhalten ausdrücklich den Wert `0`. Bei einem Update
-bewahrt `install.sh` eine vorhandene explizite `1`, aktiviert die Freigabe aber
-niemals selbst. Danach den Webdienst neu starten. Die Freigabe aktiviert
-keinen automatischen Reset: Adminrolle, aktive Störung, frische kohärente
-Doppellesung, Störereignisidentität, sicherer Stillstand,
-Temperaturprüfung, Einmaltoken, Auth 3, exaktes ACK/Echo, stabiler Readback
-und Auth 0 bleiben Pflicht.
+Der flüchtige Servicecode-Reset entspricht der Entstör-Taste am Gerät und braucht
+keine Temperatur- oder Wiederanlaufpolitik mehr. Pflicht bleiben Adminrolle,
+aktive Störung, frische kohärente Doppellesung, Störereignisidentität, Checkbox,
+Einmaltoken, Auth 3, exaktes ACK/Echo, stabiler Readback und Auth 0. Eine alte
+Zeile `OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED` in der Env-Datei
+wird ignoriert und kann entfernt werden.
 
 Vor Authentifizierung und letzter Sicherheitslesung persistiert ODM einen
 Datensatz in `service_reset_write_intents`. Die 30-s-Bestätigung wird nach dem
@@ -123,6 +113,33 @@ curl http://127.0.0.1:8084/healthz
 
 `doctor` muss `transport=serial-worker` und einen verfügbaren Worker-Socket
 melden.
+
+### Healthcheck
+
+`GET /healthz` (ohne Login, unter Base Path z. B. `/dachs/healthz`) meldet nur
+die Lebendigkeit des Webprozesses: immer HTTP 200 mit `ok: true`, dazu
+`serial_health` (`healthy`, `stale`, `error` oder `disabled`). Dieses Verhalten
+bleibt kompatibel und taugt als Liveness-Probe.
+
+`GET /healthz?deep=1` ist die Readiness-Variante für Überwachung und
+Alarmierung: HTTP 200 mit `ok: true` nur, wenn `serial_health.status` gleich
+`healthy` ist (Motorstatus-Poll nicht älter als 10 Sekunden). Andernfalls
+HTTP 503 mit `ok: false`, `serial_health`, `connection_state` und dem
+gecachten `last_error` (auf 200 Zeichen gekürzt, Dateipfade ersetzt). Die
+Antwort enthält weder Version noch Pfade und entsteht ausschließlich aus dem
+Cache des Webprozesses: kein serieller Zugriff, kein Worker-Aufruf. Ein
+gelatchter Worker zeigt sich daher nach wenigen Sekunden als `stale` oder
+`error`. Den Zustand des Workers selbst (`transport_uncertain`,
+`origin_reason`) liefert weiterhin `open-dachs doctor` beziehungsweise der
+Worker-Status.
+
+```bash
+curl -fsS 'http://127.0.0.1:8084/healthz?deep=1'   # Exit 22 bei HTTP 503
+```
+
+Beim Webstart ist der Telemetrie-Cache noch leer; ein Statuswechsel in den
+ersten 20 Sekunden nach Prozessstart wird deshalb nur auf DEBUG-Ebene
+protokolliert, spätere Wechsel nach `stale`/`error` wie bisher als WARNING.
 
 Block 22, 24 und 26 werden in einem Zielabstand von 0,75 Sekunden gelesen. Der
 tatsächliche Abstand kann nur dann größer werden, wenn die seriellen Antworten
@@ -249,7 +266,7 @@ Bereinigung läuft unabhängig vom Serialmonitor im SMTP-Dispatcher.
 Unter `System → Benutzer & Berechtigungen → Lokaler Benutzer` kann ein zweiter
 HTTP-Listener aktiviert werden. Er bindet unveränderlich nur
 `127.0.0.1`; Port 1 bis 65535 und die Rolle `admin` oder `guest` sind frei
-wählbar. Standard sind Port 80 und Adminrechte, der Listener selbst ist
+wählbar. Standard sind Port 8085 und die Rolle Gast (bestehende Werte bleiben bei Updates erhalten), der Listener selbst ist
 standardmäßig aus. Änderungen werden laufend übernommen; ein Portkonflikt
 lässt den bisherigen Listener und die gespeicherte Einstellung unverändert.
 
@@ -340,6 +357,52 @@ oder gelöscht werden. `uncertain` bedeutet, dass ein möglicher Schreibversuch
 nicht eindeutig durch ACK und Rückleseprüfung abgeschlossen wurde. In diesem
 Fall Reglerzustand und Audit zuerst fachlich prüfen; keinen blinden Wiederholungs-
 oder Löschversuch ausführen.
+
+## Performance und Caches
+
+Diese Caches leben nur im Speicher des Webdienstes, ändern kein Datenbankschema
+und lassen sich durch einen Neustart des Dienstes leeren.
+
+| Cache | Schlüssel | Gültigkeit | Zweck |
+| --- | --- | --- | --- |
+| `GET /api/history-batch` (Antwort-Bytes) | Rolle, Zeitfenster (`hours` bzw. normalisiertes `from`/`to`), `limit`, Serienliste | mindestens 5 s; bei langen Fenstern `Fenster/1000` (höchstens 60 s) | identische Diagramm-Abfragen mehrerer Browser/Tabs teilen sich eine Berechnung |
+| Bearer-Token-Prüfung (`/api/v1/*`) | SHA-256 des Tokens | 5 s, nur Erfolgsfälle | kein DB-/Dateizugriff pro EDOMI-Abfrage |
+
+Regeln:
+
+- **Aktualität:** Eine zwischengespeicherte Antwort ist höchstens
+  `Fenster/1000` alt (≈ 1 Pixel im Diagramm); bei 1–5 h Fenstern 5 s, bei 24 h
+  höchstens 60 s. Fehler (z. B. HTTP 503 „history busy") werden nie
+  zwischengespeichert.
+- **Gleichzeitige identische Abfragen** teilen sich eine Berechnung
+  (single-flight); schlägt sie fehl oder wird sie abgebrochen, rechnen die
+  Wartenden selbst. Die Leser-Zulassung (max. 2 gleichzeitige *verschiedene*
+  Berechnungen) bleibt unverändert; darüber antwortet der Dienst weiterhin
+  mit `503` + `Retry-After`.
+- **Rollen:** Die Rolle (`admin`/`guest`) ist Teil des Schlüssels; es gibt keinen
+  Cache über Rollen- oder Anmeldegrenzen. Die Anmeldung wird vor dem Cache geprüft.
+- **Token-Widerruf:** Deaktivieren/Löschen eines Tokens sowie jede Änderung an
+  Benutzern (Rolle, Aktivierung, Löschen) leeren den Token-Cache sofort. Eine
+  Änderung außerhalb des Dienstes (z. B. wiederhergestellte Datenbank) wirkt
+  spätestens nach 5 s. Ungültige Tokens werden nie zwischengespeichert; die
+  Prüfung bleibt vollständig (Scope, Eigentümer-Admin, Aktivierung).
+- **`last_used_at`** eines Tokens wird weiterhin höchstens einmal pro Minute
+  geschrieben, aber nur noch best effort: ist die Datenbank-Schreibsperre
+  belegt, wartet die Authentifizierung nicht, sondern der nächste Aufruf holt
+  die Aktualisierung nach.
+- **Stündliche Verdichtung** (`compact_adaptive_history`) hält die
+  Schreibsperre nur noch je 15-Minuten-Bucket statt über den gesamten Lauf; der
+  Monitor und Token-Aufrufe blockieren dadurch nicht mehr mehrere Sekunden.
+- Hintergrund-Browser-Tabs fragen die Diagramme nicht mehr ab
+  (`document.hidden`); beim Sichtbarwerden aktualisiert der nächste Takt sofort.
+- Es wird **kein** zusätzlicher Index benötigt: alle Pfade von
+  `/api/history-batch` (`history_samples`-Zeitindex, Zusammenfassungs-Sidecar,
+  `measurements`-Index) nutzen bereits Indizes (`EXPLAIN QUERY PLAN` im
+  Performance-Bericht). Die Last ist reine Python-Dekodierung der
+  Randzeilen (~18 000 JSON-Zeilen je 2000-Punkte-Abfrage).
+
+Diagnose: Anfragen länger als 1 s erscheinen als `slow request` im Dienst-Log
+(`LOG_SLOW_REQUEST_SECONDS`).
 
 ## Fehlerbehebung
 

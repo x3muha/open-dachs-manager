@@ -167,7 +167,8 @@ Datenverzeichnis werden Passwort-Hashes und keine Klartextpasswörter
 gespeichert.
 
 Für einen Browser direkt auf demselben Rechner lässt sich dort außerdem
-`Lokaler Benutzer` aktivieren. Standard sind Port 80 und Adminrechte; die
+`Lokaler Benutzer` aktivieren. Standard sind Port 8085 und die Rolle Gast (nur lesen); Admin
+ist eine bewusste Wahl. Bestehende Einstellungen (z. B. Port 80) bleiben bei einem Update unverändert. Die
 Funktion selbst bleibt bis zur bewussten Aktivierung aus. Der Listener ist
 fest an IPv4-Loopback `127.0.0.1` gebunden, der Bind-Host ist nicht
 konfigurierbar. Port und Rolle werden ohne Dienstneustart übernommen. Der

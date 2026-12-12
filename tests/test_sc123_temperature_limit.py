@@ -398,7 +398,7 @@ class Sc123LimitWebAppTests(unittest.TestCase):
         with self.app.store.database() as db:
             self.assertEqual(
                 db.execute("SELECT COUNT(*) FROM api_requests").fetchone()[0],
-                0,
+                1,
             )
 
     def test_preview_reads_both_blocks_twice_without_auth_or_write(self):
@@ -765,7 +765,7 @@ class Sc123LimitHTTPTests(unittest.TestCase):
         if body is not None:
             encoded = json.dumps(body)
             headers["Content-Type"] = "application/json"
-        connection.request(method, path, body=encoded, headers=headers)
+        connection.request(method, path, body=encoded, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
         response = connection.getresponse()
         result = json.loads(response.read().decode("utf-8"))
         status = response.status

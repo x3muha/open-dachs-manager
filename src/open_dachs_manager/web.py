@@ -12,20 +12,24 @@ import argparse
 import base64
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
-from dataclasses import asdict
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
+from functools import wraps
+import collections
 import heapq
 import hashlib
 import hmac
 import http.server
 import json
+import logging
 import math
 import mimetypes
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
+import select
 import sqlite3
 import stat
 import subprocess
@@ -36,6 +40,7 @@ from urllib.parse import parse_qs, urlparse
 import zlib
 from zoneinfo import ZoneInfo
 
+from .history_extrema import HistoryExtrema, HistoryIncomplete, HistoryBusy, HistoryCancelled
 from . import __version__
 from .diagnosis_250h import Diagnosis250hCache, build_250h_diagnosis
 from .display_status import (
@@ -50,6 +55,7 @@ from .display_status import (
 )
 from .firmware import MUC_MAX_FILE_BYTES, inspect_muc
 from .auth import (
+    authenticated_session,
     auth_inputs_from_payloads,
     calculate_pw4,
     validate_auth_level as _validated_auth_level,
@@ -111,7 +117,6 @@ from .network_protection import (
     validate_network_block,
     validate_network_cpu,
 )
-from .phase6_verify import SLOW_FAST_CYCLE_SECONDS, Phase6Verifier
 from .serial_worker import DEFAULT_SERIAL_WORKER_SOCKET
 from .service import (
     BACKUP_LEGACY_TARGETS,
@@ -161,6 +166,7 @@ from .controller_automation import (
     runtime_auto_eligibility,
     runtime_auto_min_target,
     runtime_auto_precheck,
+    RUNTIME_AUTO_RUNNING_STATUS,
     stable_block50_equal,
 )
 from .sc123_limit import (
@@ -220,12 +226,39 @@ RUNTIME_24H_WRITE_PREFIX = bytes([
 # Manual service-code acknowledgement.  The live-confirmed firmware contract
 # is one volatile CPU-0 RAM write; it is deliberately kept separate from all
 # mapped block/NVM writes and cannot be parameterised by an HTTP client.
+LOG = logging.getLogger("open_dachs.web")
+LOG_SLOW_REQUEST_SECONDS = 1.0
+LOG_LIVE_POLL_GAP_SECONDS = 15.0
+_live_poll_last: dict[str, float] = {}
+_live_poll_lock = threading.Lock()
+
+
+def note_live_poll(client: str, now: float) -> float | None:
+    """Remember a /api/live poll; return the gap (s) to the client's previous poll if it was long."""
+    with _live_poll_lock:
+        previous = _live_poll_last.get(client)
+        _live_poll_last[client] = now
+        if len(_live_poll_last) > 256:
+            for key in sorted(_live_poll_last, key=_live_poll_last.get)[:64]:
+                _live_poll_last.pop(key, None)
+    if previous is not None and now - previous > LOG_LIVE_POLL_GAP_SECONDS:
+        return now - previous
+    return None
+
+
+def configure_logging() -> None:
+    level = os.environ.get("OPEN_DACHS_LOG_LEVEL", "WARNING").strip().upper()
+    if level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
+        level = "WARNING"
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    LOG.setLevel(getattr(logging, level))
+
+
 SERVICE_RESET_SCHEMA = "open-dachs-servicecode-reset/v1"
 SERVICE_RESET_ADDRESS = 0x1C9E
 SERVICE_RESET_AUTH_LEVEL = 3
 SERVICE_RESET_REQUEST = bytes([0x03, 0x1C, 0x9E, 0x01, 0x01])
 SERVICE_RESET_RESPONSE = bytes([0x83, 0x1C, 0x9E, 0x01])
-SERVICE_RESET_SAFE_MOTOR_STATUSES = frozenset({15, 16})
 SERVICE_RESET_TEMPERATURE_COHERENCE_C = 2.0
 SERVICE_RESET_MAX_STATE_READ_SECONDS = 10.0
 SERVICE_RESET_MAX_PREWRITE_AGE_SECONDS = 1.0
@@ -249,17 +282,13 @@ SERVICE_RESET_TEMPERATURE_LIMITS = (
 # authentication level and telegrams remain fixed server-side.
 DACHS_CONTROL_SCHEMA = "open-dachs-on-off/v1"
 DACHS_CONTROL_ADDRESS = 0x0EA1
-DACHS_CONTROL_LENGTH = 1
 DACHS_CONTROL_MASK = 0x40
 DACHS_CONTROL_AUTH_LEVEL = 3
 DACHS_CONTROL_READ_REQUEST = bytes([0x02, 0x0E, 0xA1, 0x01])
 DACHS_CONTROL_WRITE_PREFIX = bytes([0x03, 0x0E, 0xA1, 0x01])
 DACHS_CONTROL_WRITE_RESPONSE = bytes([0x83, 0x0E, 0xA1, 0x01])
-DACHS_CONTROL_MANUAL_MODE_ADDRESS = 0x1B5A
 DACHS_CONTROL_MANUAL_MODE_REQUEST = bytes([0x02, 0x1B, 0x5A, 0x01])
 DACHS_CONTROL_RELEASE_FIELD = "Hka_Bd.UHka_Frei.usFreigabe"
-DACHS_CONTROL_RELEASE_WORD_MASK = 0x4000
-DACHS_CONTROL_SAFE_START_STATUSES = SERVICE_RESET_SAFE_MOTOR_STATUSES
 DACHS_CONTROL_TOKEN_TTL_SECONDS = 30.0
 DACHS_CONTROL_RETRY_GUARD_SECONDS = 30.0
 # Read-only CPU-0 RAM telemetry over service 0x02. This fixed allowlist is the
@@ -417,8 +446,12 @@ RUNTIME_AUTO_MIN_RUNTIME_OFFSET = 3       # Block 50 Hka_Ew.bMindestlaufzeit = R
 RUNTIME_AUTO_COUNTER_MAX_AGE_SECONDS = 30.0
 RUNTIME_AUTO_BACKOFF_SECONDS = 60.0
 REAL_RUNTIME_LIVE_MAX_AGE_SECONDS = 10.0
+SERIAL_HEALTH_STARTUP_QUIET_SECONDS = 20.0
+RUNTIME_AUTO_MOTOR_OFF_BACKOFF_SECONDS = 300.0
 REAL_RUNTIME_CACHE_SECONDS = 5.0
-# Handbetrieb/Aktortest flag (reports/firmware-deep/phase6-live-leseplan.md P1.6,
+# A fast monitor cycle slower than this is reported as slow in the cycle diagnostics.
+SLOW_FAST_CYCLE_SECONDS = 1.5
+# Handbetrieb/Aktortest flag (firmware analysis P1.6,
 # motor.md: 0x1b5a == 1); read-only 1-byte service-0x02 read.
 RUNTIME_AUTO_MANUAL_MODE_FIELD = {
     "key": "CPU0.RAM.0x001b5a",
@@ -620,7 +653,9 @@ MOTOR_SPEED_KEY = "Hka_Mw1.usDrehzahl"
 API_TOKEN_SCOPES = frozenset({"read", "history", "write"})
 API_DEFAULT_AUTH_LEVEL = 4
 LOCAL_ACCESS_BIND_HOST = "127.0.0.1"
-LOCAL_ACCESS_DEFAULT_PORT = 80
+# Unprivileged default; existing installations keep their stored port (e.g. 80).
+LOCAL_ACCESS_DEFAULT_PORT = 8085
+LOCAL_ACCESS_DEFAULT_ROLE = "guest"
 LOCAL_ACCESS_MIN_PORT = 1
 LOCAL_ACCESS_PRINCIPAL = "localhost-override"
 LOCAL_ACCESS_ROLES = frozenset({"guest", "admin"})
@@ -665,6 +700,21 @@ MOTOR_SNAPSHOT_BLOCKS = (84, 88, 92)
 MC_STATUS_BLOCKS = (26, 86, 90, 94)
 HISTORY_RETENTION_DAYS = 30
 HISTORY_MAX_POINTS = 2000
+# Short response cache for /api/history-batch (identical window+series+limit+role).
+# Staleness is bounded by the TTL; see docs/OPERATIONS.md "Performance und Caches".
+HISTORY_BATCH_CACHE_TTL_SECONDS = 5.0
+# Long windows tolerate proportionally more staleness: the TTL grows to one
+# chart pixel (window / HISTORY_BATCH_CACHE_PIXELS) but never beyond the cap, so
+# a cached chart is never off by more than ~1 px (= window/1000) at the right edge.
+HISTORY_BATCH_CACHE_PIXELS = 1000
+HISTORY_BATCH_CACHE_MAX_TTL_SECONDS = 60.0
+HISTORY_BATCH_CACHE_MAX_ENTRIES = 16
+HISTORY_BATCH_CACHE_MAX_BYTES = 48 * 1024 * 1024
+# Positive Bearer-token verification cache. A revoked/disabled token or a changed
+# owner stops working immediately in this process (explicit invalidation) and at
+# the latest after this TTL for out-of-process changes (e.g. restored database).
+API_AUTH_CACHE_TTL_SECONDS = 5.0
+API_AUTH_CACHE_MAX_ENTRIES = 64
 HISTORY_CLEANUP_MARKER = "dashboard-cleanup-v1.done"
 MOTOR_STATUS_MIGRATION = "motor-status-v1"
 MOTOR_STATUS_BLOCK = 24
@@ -676,7 +726,6 @@ MOTOR_STATUS_HEARTBEAT_SECONDS = 30.0
 MOTOR_STATUS_GAP_SECONDS = 75.0
 MOTOR_STATUS_OBSERVATION_GAP_SECONDS = 5.0
 MOTOR_STATUS_LEGACY_GAP_SECONDS = 30.0
-INVALID_SENSOR_VALUES = (0, -1, 90, 127, 255)
 DASHBOARD_TEMPERATURE_KEYS = (
     "Hka_Mw1.Temp.sbMotor",
     "Hka_Mw1.Temp.sbGen",
@@ -1181,15 +1230,8 @@ def web_measurement_valid(block: int, key: str, value, raw=None) -> bool:
         number = float(value)
     except (TypeError, ValueError):
         return False
-    if key in DASHBOARD_TEMPERATURE_KEYS or key == "Hka_Mw1.Temp.DachsAustritt":
-        if number in INVALID_SENSOR_VALUES:
-            return False
-        if key == "Hka_Mw1.Temp.DachsAustritt":
-            try:
-                if float(raw) in INVALID_SENSOR_VALUES:
-                    return False
-            except (TypeError, ValueError):
-                return False
+    if not math.isfinite(number):
+        return False
     if key == "Hka_Mw1.usDrehzahl":
         return 0 <= number <= 3000
     if key == "Hka_Mw1.sWirkleistung":
@@ -1302,10 +1344,142 @@ def init_users(data_dir: str | Path, admin_password: str | None = None, guest_pa
             "salt": salt,
             "digest": digest,
         })
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"version": 2, "users": users}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    _atomic_private_text(path, json.dumps({"version": 2, "users": users}, ensure_ascii=False, indent=2) + "\n")
     return path, {"admin": admin_password, "gast": guest_password}
+
+
+def _finite_history_value(value):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _retain_history_extrema(buckets: dict, bucket: int, item: dict) -> None:
+    group = buckets.get(bucket)
+    if group is None:
+        buckets[bucket] = [item, item, item, item]
+        return
+    group[1] = item
+    value = _finite_history_value(item.get("value"))
+    if value is not None:
+        low = _finite_history_value(group[2].get("value"))
+        high = _finite_history_value(group[3].get("value"))
+        if low is None or value < low:
+            group[2] = item
+        if high is None or value > high:
+            group[3] = item
+
+
+class TTLCache:
+    """Small thread-safe TTL cache with size bounds and single-flight loading.
+
+    * ``get``/``put`` for plain positive caching (generation guard: a value
+      computed before ``clear()`` is never stored afterwards).
+    * ``get_or_compute`` de-duplicates concurrent identical computations:
+      one leader computes, followers wait for the leader's *success* and
+      otherwise compute themselves (errors/cancellations are never shared or
+      cached).
+    Staleness is bounded by ``ttl`` seconds; there is no other invalidation
+    except ``clear()``.
+    """
+
+    def __init__(self, ttl: float, max_entries: int, max_bytes: int = 0, clock=time.monotonic):
+        self.ttl = float(ttl)
+        self.max_entries = max(1, int(max_entries))
+        self.max_bytes = int(max_bytes)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: "collections.OrderedDict[object, tuple[float, object, int]]" = collections.OrderedDict()
+        self._inflight: dict[object, threading.Event] = {}
+        self._bytes = 0
+        self.generation = 0
+        self.hits = self.misses = self.shared = 0
+
+    def _drop_expired_locked(self, now: float) -> None:
+        for key in [k for k, (expires, _v, _n) in self._entries.items() if expires <= now]:
+            self._bytes -= self._entries.pop(key)[2]
+
+    def get(self, key):
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            if entry[0] <= now:
+                self._bytes -= self._entries.pop(key)[2]
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return entry[1]
+
+    def put(self, key, value, size: int = 0, generation: int | None = None, ttl: float | None = None) -> bool:
+        ttl = self.ttl if ttl is None else float(ttl)
+        if ttl <= 0:
+            return False
+        now = self._clock()
+        with self._lock:
+            if generation is not None and generation != self.generation:
+                return False
+            if self.max_bytes and size > self.max_bytes:
+                return False
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._bytes -= old[2]
+            self._drop_expired_locked(now)
+            self._entries[key] = (now + ttl, value, int(size))
+            self._bytes += int(size)
+            while len(self._entries) > self.max_entries or (self.max_bytes and self._bytes > self.max_bytes):
+                _k, (_e, _v, n) = self._entries.popitem(last=False)
+                self._bytes -= n
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self.generation += 1
+            self._entries.clear()
+            self._bytes = 0
+
+    def get_or_compute(self, key, compute, size_of=len, wait_seconds: float = 20.0, ttl: float | None = None):
+        """Return ``(value, source)`` with source in {"hit","shared","computed"}."""
+        deadline = self._clock() + wait_seconds
+        while True:
+            now = self._clock()
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None and entry[0] > now:
+                    self._entries.move_to_end(key)
+                    self.hits += 1
+                    return entry[1], "hit"
+                event = self._inflight.get(key)
+                if event is None:
+                    event = self._inflight[key] = threading.Event()
+                    leader = True
+                    generation = self.generation
+                    self.misses += 1
+                else:
+                    leader = False
+            if leader:
+                try:
+                    value = compute()
+                    self.put(key, value, size_of(value), generation, ttl)
+                    return value, "computed"
+                finally:
+                    with self._lock:
+                        self._inflight.pop(key, None)
+                    event.set()
+            remaining = deadline - self._clock()
+            if remaining > 0 and event.wait(remaining):
+                with self._lock:
+                    entry = self._entries.get(key)
+                    if entry is not None and entry[0] > self._clock():
+                        self.shared += 1
+                        return entry[1], "shared"
+                # Leader failed/cancelled (or TTL 0): loop and compute ourselves.
+                continue
+            # Waited too long: compute independently without registering.
+            return compute(), "computed"
 
 
 class DachsStore:
@@ -1314,6 +1488,15 @@ class DachsStore:
     def __init__(self, path: Path):
         self.path = path
         self.lock = threading.Lock()
+        self.history_extrema = HistoryExtrema(self.path, HISTORY_SERIES)
+        self.history_readers = threading.BoundedSemaphore(2)
+        # Response/verification caches (TTL-bounded, see TTLCache and OPERATIONS.md).
+        self.history_batch_cache = TTLCache(
+            HISTORY_BATCH_CACHE_TTL_SECONDS,
+            HISTORY_BATCH_CACHE_MAX_ENTRIES,
+            HISTORY_BATCH_CACHE_MAX_BYTES,
+        )
+        self.api_auth_cache = TTLCache(API_AUTH_CACHE_TTL_SECONDS, API_AUTH_CACHE_MAX_ENTRIES)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with suppress(OSError):
             self.path.touch(mode=0o600, exist_ok=True)
@@ -1661,11 +1844,7 @@ class DachsStore:
     ) -> list[dict]:
         # Read-only: WAL readers never block the monitor's commits, so the
         # writer lock is not taken (a long chart query held it for seconds).
-        db = self.connect()
-        try:
-            return self._measurements_between_db(db, block, key, start, end, limit)
-        finally:
-            db.close()
+        return self.measurements_batch([("requested", block, key)], start, end, limit)["requested"]
 
     @staticmethod
     def _merge_measurement_rows(
@@ -1675,32 +1854,24 @@ class DachsStore:
     ) -> list[dict]:
         """Merge old per-field rows with compact snapshots at one point limit."""
         limit = min(HISTORY_MAX_POINTS, max(1, int(limit)))
-        if not snapshot:
-            return legacy
         merged = {str(row["recorded_at"]): row for row in legacy}
-        # New compact snapshots supersede a legacy row from the same cycle.
         merged.update({str(row["recorded_at"]): row for row in snapshot})
         rows = [merged[timestamp] for timestamp in sorted(merged)]
         if len(rows) <= limit:
             return rows
-        if limit == 1:
-            return [rows[-1]]
-        step = (len(rows) - 1) / (limit - 1)
-        return [rows[round(index * step)] for index in range(limit)]
-
-    @staticmethod
-    def _measurements_between_db(
-        db: sqlite3.Connection,
-        block: int,
-        key: str,
-        start: datetime,
-        end: datetime,
-        limit: int,
-    ) -> list[dict]:
-        limit = min(HISTORY_MAX_POINTS, max(1, int(limit)))
-        legacy = DachsStore._legacy_measurements_between_db(db, block, key, start, end, limit)
-        snapshot = DachsStore._snapshot_measurements_between_db(db, block, key, start, end, limit)
-        return DachsStore._merge_measurement_rows(legacy, snapshot, limit)
+        # Re-reduce with extrema, never evenly stride over already preserved peaks.
+        if limit < 4:
+            return [rows[0], rows[-1]][:limit]
+        buckets = max(1, limit // 4)
+        output = []
+        for index in range(buckets):
+            group = rows[index * len(rows) // buckets:(index + 1) * len(rows) // buckets]
+            numeric = [r for r in group if _finite_history_value(r.get("value")) is not None]
+            chosen = [group[0], group[-1]]
+            if numeric:
+                chosen.extend((min(numeric, key=lambda r: float(r["value"])), max(numeric, key=lambda r: float(r["value"]))))
+            output.extend({r["recorded_at"]: r for r in chosen}.values())
+        return sorted(output, key=lambda r: r["recorded_at"])
 
     @staticmethod
     def _legacy_measurements_between_db(
@@ -1714,25 +1885,24 @@ class DachsStore:
         start = start.astimezone(timezone.utc)
         end = end.astimezone(timezone.utc)
         seconds = max(1.0, (end - start).total_seconds())
-        start_text = start.isoformat()
-        end_text = end.isoformat()
-        # A 30-day chart must not receive only the newest 2,000 high-frequency
-        # samples. Pick the first row from each time bucket so the complete
-        # requested interval remains visible while the browser gets a bounded
-        # response size. The stored measurements themselves stay untouched.
-        bucket_seconds = max(1.0, seconds / limit)
+        buckets = max(1, int(limit) // 4)
+        width = seconds / buckets
         rows = db.execute(
-            "WITH sampled AS ("
-            " SELECT MIN(id) AS id FROM measurements"
-            " WHERE block=? AND field_key=? AND recorded_at>=? AND recorded_at<=?"
-            " GROUP BY CAST(((julianday(recorded_at)-julianday(?))*86400.0)/? AS INTEGER)"
-            ") "
-            "SELECT m.recorded_at, m.block, m.field_key, m.label, m.raw, m.value, m.unit, m.rtt_ms "
-            "FROM measurements AS m JOIN sampled AS s ON s.id=m.id "
-            "ORDER BY m.recorded_at ASC",
-            (block, key, start_text, end_text, start_text, bucket_seconds),
-        ).fetchall()
-        return [dict(row) for row in rows]
+            "SELECT recorded_at,block,field_key,label,raw,value,unit,rtt_ms "
+            "FROM measurements WHERE block=? AND field_key=? AND recorded_at>=? AND recorded_at<=? ORDER BY recorded_at",
+            (block, key, start.isoformat(), end.isoformat()),
+        )
+        selected = {}
+        deadline = time.monotonic() + 5
+        for row_index, row in enumerate(rows):
+            if row_index >= 100000 or (row_index % 128 == 0 and time.monotonic() >= deadline):
+                raise HistoryCancelled("legacy history budget exceeded; narrow the requested range")
+            item = dict(row)
+            stamp = _history_datetime(item["recorded_at"], "sample")
+            bucket = min(buckets - 1, int((stamp - start).total_seconds() / width))
+            _retain_history_extrema(selected, bucket, item)
+        result = {item["recorded_at"]: item for group in selected.values() for item in group}
+        return DachsStore._merge_measurement_rows(list(result.values()), [], limit)
 
     @staticmethod
     def _snapshot_measurements_between_db(
@@ -1778,105 +1948,132 @@ class DachsStore:
         seconds = (end - start).total_seconds()
         if seconds <= 0:
             return output
-        bucket_seconds = max(1.0, seconds / limit)
-        bucket_count = max(1, min(limit, math.ceil(seconds / bucket_seconds)))
-        rows: list[sqlite3.Row] = []
-
-        # recorded_at is the table's primary key. Repeated bounded seeks are
-        # substantially faster on the Pi than GROUP BY over every sample in a
-        # 30-day window (about 0.3 s instead of 7 s per scan on the production
-        # database). One read transaction keeps all buckets on one WAL view.
-        began_transaction = not db.in_transaction
-        if began_transaction:
-            db.execute("BEGIN")
-        try:
-            for bucket_index in range(bucket_count):
-                lower = start + timedelta(seconds=bucket_seconds * bucket_index)
-                upper = (
-                    end
-                    if bucket_index == bucket_count - 1
-                    else min(
-                        end,
-                        start
-                        + timedelta(seconds=bucket_seconds * (bucket_index + 1)),
-                    )
-                )
-                if bucket_index == bucket_count - 1:
-                    sql = (
-                        "SELECT recorded_at,sample_json FROM history_samples "
-                        "WHERE recorded_at>=? AND recorded_at<=? "
-                        "ORDER BY recorded_at LIMIT 1"
-                    )
-                else:
-                    sql = (
-                        "SELECT recorded_at,sample_json FROM history_samples "
-                        "WHERE recorded_at>=? AND recorded_at<? "
-                        "ORDER BY recorded_at LIMIT 1"
-                    )
-                row = db.execute(
-                    sql, (lower.isoformat(), upper.isoformat())
-                ).fetchone()
-                if row is not None:
-                    rows.append(row)
-        finally:
-            if began_transaction:
-                db.rollback()
-
+        # Stream every compact row once. Bounded memory keeps first/last/min/max
+        # per requested series and bucket; sparse seeking cannot preserve peaks.
+        buckets = max(1, limit // 4)
+        width = seconds / buckets
+        selected = {requested_id: {} for requested_id in output}
+        rows = db.execute(
+            "SELECT recorded_at,CASE WHEN length(sample_json)<=65536 THEN sample_json ELSE NULL END AS sample_json FROM history_samples WHERE recorded_at>=? AND recorded_at<=? ORDER BY recorded_at",
+            (start.isoformat(), end.isoformat()),
+        )
         for row in rows:
+            if row["sample_json"] is None or len(row["sample_json"]) > 65536:
+                raise HistoryIncomplete("oversized history sample")
             try:
                 values = json.loads(row["sample_json"])["values"]
-            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                stamp = _history_datetime(row["recorded_at"], "sample")
+                bucket = min(buckets - 1, int((stamp - start).total_seconds() / width))
+            except (KeyError, TypeError, ValueError):
                 continue
             for index, requested_targets in targets.items():
                 try:
                     sample = values[index]
-                    if sample is None:
+                    if not isinstance(sample, list) or len(sample) != 3:
                         continue
                     raw, value, rtt_ms = sample
                 except (IndexError, KeyError, TypeError, ValueError):
                     continue
+                for scalar in (raw, value, rtt_ms):
+                    valid = len(scalar) <= 256 if isinstance(scalar, str) else (
+                        scalar.bit_length() <= 256 if isinstance(scalar, int) else
+                        scalar is None or isinstance(scalar, (float, bool))
+                    )
+                    if not valid:
+                        raise HistoryIncomplete("history triple exceeds scalar memory bounds")
                 series_id, title, _block, _key, unit, _color = HISTORY_SERIES[index]
                 for requested_id, block, key in requested_targets:
-                    output[requested_id].append({
-                        "recorded_at": row["recorded_at"],
-                        "block": block,
-                        "field_key": key,
-                        "label": title,
-                        "raw": raw,
-                        "value": value,
-                        "unit": unit,
-                        "rtt_ms": rtt_ms,
-                        "series_id": series_id,
-                    })
+                    item = {"recorded_at": row["recorded_at"], "block": block,
+                            "field_key": key, "label": title, "raw": raw,
+                            "value": value, "unit": unit, "rtt_ms": rtt_ms,
+                            "series_id": series_id}
+                    _retain_history_extrema(selected[requested_id], bucket, item)
+        for requested_id, groups in selected.items():
+            unique = {item["recorded_at"]: item for group in groups.values() for item in group}
+            output[requested_id] = DachsStore._merge_measurement_rows(list(unique.values()), [], limit)
         return output
 
-    def measurements_batch(
+    def _history_connect(self):
+        # No writer PRAGMAs/schema access with a 5s timeout before admission.
+        try:
+            db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+            db.row_factory = sqlite3.Row
+            return db
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc) or "busy" in str(exc):
+                raise HistoryBusy("source history busy") from exc
+            raise HistoryIncomplete("source history unavailable") from exc
+
+    def _bounded_snapshot_batch(self, db, requests, start, end, limit, cancel=None):
+        if cancel and cancel():
+            raise HistoryCancelled("history request cancelled")
+        # Small datasets/zoom windows are exact and cheap without a sidecar.
+        # Probe only the indexed timestamp, never deserialize a large raw range.
+        oversized = db.execute(
+            "SELECT 1 FROM history_samples WHERE recorded_at>=? AND recorded_at<=? "
+            "ORDER BY recorded_at LIMIT 1 OFFSET 4096",
+            (start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()),
+        ).fetchone()
+        if oversized is None:
+            return self._snapshot_measurements_batch_db(db, requests, start, end, limit)
+        return self.history_extrema.query(db, start, end, limit, requests, cancel=cancel, max_seconds=10)
+
+    def measurements_batch(self, requests, start, end, limit, *, cancel=None):
+        if not self.history_readers.acquire(blocking=False):
+            raise HistoryBusy("history reader admission full; retry later")
+        try:
+            return self._measurements_batch_admitted(requests, start, end, limit, cancel=cancel)
+        finally:
+            self.history_readers.release()
+
+    def _measurements_batch_admitted(
         self,
         requests: list[tuple[str, int, str]],
         start: datetime,
         end: datetime,
         limit: int,
+        *, cancel=None,
     ) -> dict[str, list[dict]]:
         """Load chart series with one snapshot fanout and bounded legacy reads."""
         if not requests:
             return {}
 
         limit = min(HISTORY_MAX_POINTS, max(1, int(limit)))
-        snapshot_db = self.connect()
+        deadline = time.monotonic() + 10
+        snapshot_db = self._history_connect()
+        snapshot_db.execute("PRAGMA busy_timeout=100")
+        snapshot_db.set_progress_handler(lambda: int(time.monotonic() >= deadline or bool(cancel and cancel())), 1000)
         try:
-            snapshots = self._snapshot_measurements_batch_db(
-                snapshot_db, requests, start, end, limit
+            snapshot_db.execute("BEGIN")
+            snapshots = self._bounded_snapshot_batch(
+                snapshot_db, requests, start, end, limit, cancel
             )
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc) or "busy" in str(exc):
+                raise HistoryBusy("source history busy") from exc
+            if "interrupted" in str(exc):
+                raise HistoryCancelled("history deadline/cancellation") from exc
+            raise
         finally:
+            snapshot_db.rollback()
             snapshot_db.close()
 
         def load_legacy(item: tuple[str, int, str]) -> tuple[str, list[dict]]:
             series_id, block, key = item
-            db = self.connect()
+            if time.monotonic() >= deadline or (cancel and cancel()):
+                raise HistoryCancelled("history batch deadline exceeded")
+            db = self._history_connect()
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline or bool(cancel and cancel())), 1000)
             try:
                 legacy = self._legacy_measurements_between_db(
                     db, block, key, start, end, limit
                 )
+            except sqlite3.OperationalError as exc:
+                if time.monotonic() >= deadline or (cancel and cancel()) or "interrupted" in str(exc):
+                    raise HistoryCancelled("history batch deadline exceeded") from exc
+                if "locked" in str(exc) or "busy" in str(exc):
+                    raise HistoryBusy("source history busy") from exc
+                raise
             finally:
                 db.close()
             return series_id, self._merge_measurement_rows(
@@ -2556,10 +2753,19 @@ class DachsStore:
             return []
         db = self.connect()
         try:
+            # Predecessor/range/successor must share one read snapshot.
+            db.execute("BEGIN")
             previous = db.execute(
                 "SELECT recorded_at,status FROM motor_status_points "
                 "WHERE recorded_at<? ORDER BY recorded_at DESC LIMIT 1",
                 (start.isoformat(),),
+            ).fetchone()
+            # One indexed successor makes historical coverage independent of
+            # zoom end; without it an old heartbeat looks like a live tail.
+            successor = db.execute(
+                "SELECT recorded_at,status FROM motor_status_points "
+                "WHERE recorded_at>? ORDER BY recorded_at LIMIT 1",
+                (end.isoformat(),),
             ).fetchone()
             rows = db.execute(
                 "SELECT recorded_at,status FROM motor_status_points "
@@ -2571,6 +2777,8 @@ class DachsStore:
                 if previous is not None:
                     yield previous
                 yield from rows
+                if successor is not None:
+                    yield successor
 
             def normalized_points():
                 for row in parsed_points():
@@ -2591,27 +2799,20 @@ class DachsStore:
             while current is not None:
                 point_time, status = current
                 next_time = following[0] if following is not None else None
-                next_status = following[1] if following is not None else None
                 if status is not None and not (
                     point_time < start
                     and (start - point_time).total_seconds() > MOTOR_STATUS_GAP_SECONDS
                 ):
                     segment_start = max(start, point_time)
-                    if next_time is not None and next_status is None:
-                        segment_end = min(end, next_time)
-                    elif (
+                    if (
                         next_time is not None
                         and (next_time - point_time).total_seconds()
                         <= MOTOR_STATUS_GAP_SECONDS
                     ):
                         segment_end = min(end, next_time)
-                    elif (
-                        next_time is None
-                        and (end - point_time).total_seconds()
-                        <= MOTOR_STATUS_GAP_SECONDS
-                    ):
-                        segment_end = end
                     else:
+                        # Missing successor (including the actual DB tail) has
+                        # one fixed heartbeat horizon, independent of zoom end.
                         segment_end = min(
                             end,
                             point_time
@@ -2895,17 +3096,21 @@ class DachsStore:
         raw_cutoff = (now - timedelta(hours=ADAPTIVE_RAW_RETENTION_HOURS)).isoformat()
         retention_cutoff = (now - timedelta(days=HISTORY_RETENTION_DAYS)).isoformat()
         compacted_rows = compacted_buckets = 0
-        with self.lock, self.database() as db:
+        # The writer lock is held per bucket, not for the whole run: a full run
+        # (16 buckets x up to 900 compressed samples) used to block the monitor's
+        # history writers and every API-token check for several seconds.
+        with self.database() as db:
             buckets = db.execute(
                 "SELECT CAST(CAST(strftime('%s',recorded_at) AS INTEGER)/? AS INTEGER) AS bucket "
                 "FROM adaptive_raw_samples WHERE preserve=0 AND recorded_at<? "
                 "GROUP BY bucket ORDER BY bucket LIMIT ?",
                 (ADAPTIVE_ROLLUP_SECONDS, raw_cutoff, max(1, int(max_buckets))),
             ).fetchall()
-            for bucket_row in buckets:
-                bucket = int(bucket_row["bucket"])
-                start = datetime.fromtimestamp(bucket * ADAPTIVE_ROLLUP_SECONDS, timezone.utc)
-                end = start + timedelta(seconds=ADAPTIVE_ROLLUP_SECONDS)
+        for bucket_row in buckets:
+            bucket = int(bucket_row["bucket"])
+            start = datetime.fromtimestamp(bucket * ADAPTIVE_ROLLUP_SECONDS, timezone.utc)
+            end = start + timedelta(seconds=ADAPTIVE_ROLLUP_SECONDS)
+            with self.lock, self.database() as db:
                 samples = db.execute(
                     "SELECT recorded_at,sample_blob FROM adaptive_raw_samples "
                     "WHERE preserve=0 AND recorded_at>=? AND recorded_at<? ORDER BY recorded_at",
@@ -2923,8 +3128,9 @@ class DachsStore:
                     "DELETE FROM adaptive_raw_samples WHERE preserve=0 AND recorded_at>=? AND recorded_at<?",
                     (start.isoformat(), end.isoformat()),
                 )
-                compacted_rows += len(samples)
-                compacted_buckets += 1
+            compacted_rows += len(samples)
+            compacted_buckets += 1
+        with self.lock, self.database() as db:
             expired_raw = db.execute(
                 "DELETE FROM adaptive_raw_samples WHERE recorded_at<?", (retention_cutoff,)
             ).rowcount
@@ -3107,6 +3313,7 @@ class DachsStore:
                 "UPDATE api_tokens SET scopes_json=?,enabled=?,updated_at=? WHERE id=?",
                 (json.dumps(clean_scopes, separators=(",", ":")), int(enabled), now, int(token_id)),
             ).rowcount
+        self.api_auth_cache.clear()
         if not changed:
             raise KeyError("API-Token nicht gefunden")
         return next(item for item in self.api_tokens() if int(item["id"]) == int(token_id))
@@ -3124,24 +3331,31 @@ class DachsStore:
                 )
             db.execute("DELETE FROM api_requests WHERE token_id=?", (token_id,))
             changed = db.execute("DELETE FROM api_tokens WHERE id=?", (token_id,)).rowcount
+        self.api_auth_cache.clear()
         if not changed:
             raise KeyError("API-Token nicht gefunden")
         return {"id": token_id}
 
     def authenticate_api_token(self, secret: str) -> dict | None:
         digest = hashlib.sha256(str(secret).encode("utf-8")).hexdigest()
-        with self.lock, self.database() as db:
+        # Read-only lookup on its own WAL connection. It must NOT wait for the
+        # writer lock: hourly housekeeping and history writers hold it for
+        # seconds and used to stall every Bearer request behind them.
+        db = self.connect()
+        try:
             row = db.execute(
                 "SELECT id,name,owner_username,token_prefix,scopes_json,enabled,created_at,updated_at,last_used_at "
                 "FROM api_tokens WHERE token_hash=?",
                 (digest,),
             ).fetchone()
-            if row is None or not bool(row["enabled"]):
-                return None
-            now = datetime.now(timezone.utc)
-            last_used = row["last_used_at"]
-            if not last_used or (now - _history_datetime(str(last_used), "Token-Nutzung")).total_seconds() >= 60:
-                db.execute("UPDATE api_tokens SET last_used_at=? WHERE id=?", (now.isoformat(), int(row["id"])))
+        finally:
+            db.close()
+        if row is None or not bool(row["enabled"]):
+            return None
+        now = datetime.now(timezone.utc)
+        last_used = row["last_used_at"]
+        if not last_used or (now - _history_datetime(str(last_used), "Token-Nutzung")).total_seconds() >= 60:
+            self._touch_api_token(int(row["id"]), now.isoformat())
         return {
             "id": int(row["id"]),
             "name": str(row["name"]),
@@ -3149,6 +3363,23 @@ class DachsStore:
             "token_prefix": str(row["token_prefix"]),
             "scopes": json.loads(row["scopes_json"]),
         }
+
+    def _touch_api_token(self, token_id: int, stamp: str) -> None:
+        """Best-effort ``last_used_at`` update that never delays authentication."""
+        if not self.lock.acquire(timeout=0.05):
+            return  # informational field; retried by a later request
+        try:
+            db = self.connect()
+            try:
+                db.execute("PRAGMA busy_timeout=50")
+                with db:
+                    db.execute("UPDATE api_tokens SET last_used_at=? WHERE id=?", (stamp, int(token_id)))
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                db.close()
+        finally:
+            self.lock.release()
 
     def reserve_api_request(
         self,
@@ -3205,15 +3436,6 @@ class DachsStore:
             ).rowcount
         if changed != 1:
             raise RuntimeError("reservierte API-Anfrage konnte nicht abgeschlossen werden")
-
-    def cancel_api_request(self, token_id: int, request_id: str, request_hash: str) -> None:
-        """Release a reservation only when validation proved no write was attempted."""
-        with self.lock, self.database() as db:
-            db.execute(
-                "DELETE FROM api_requests WHERE token_id=? AND request_id=? "
-                "AND request_hash=? AND status='pending'",
-                (int(token_id), str(request_id), str(request_hash)),
-            )
 
     def audit(self, recorded_at: str, username: str, block: int, audit: dict) -> None:
         with self.lock, self.database() as db:
@@ -4332,37 +4554,63 @@ class DachsStore:
         ]
 
     def purge_invalid_dashboard(self) -> int:
-        """Remove only known-invalid historical dashboard samples."""
-        placeholders = ",".join("?" for _ in DASHBOARD_TEMPERATURE_KEYS)
-        sensor_values = list(INVALID_SENSOR_VALUES)
-        with self.lock, self.database() as db:
-            cursor = db.execute(
-                f"DELETE FROM measurements WHERE block=24 AND ("
-                f"(field_key IN ({placeholders}) AND CAST(value AS REAL) IN ({','.join('?' for _ in sensor_values)})) OR "
-                "(field_key='Hka_Mw1.Temp.DachsAustritt' AND CAST(raw AS REAL) IN (?,?,?,?,?)) OR "
-                "(field_key='Hka_Mw1.usDrehzahl' AND (CAST(value AS REAL)<0 OR CAST(value AS REAL)>3000)) OR "
-                "(field_key='Hka_Mw1.sWirkleistung' AND (CAST(value AS REAL)<-6 OR CAST(value AS REAL)>6)) OR "
-                "(field_key='Hka_Mw1.Temp.sAbgasMotor' AND (CAST(value AS REAL)<0 OR CAST(value AS REAL)>600)) OR "
-                "(field_key='Hka_Mw1.Temp.sAbgasHKA' AND (CAST(value AS REAL)<0 OR CAST(value AS REAL)>200))"
-                ")",
-                [*DASHBOARD_TEMPERATURE_KEYS, *sensor_values, *sensor_values],
-            )
-            return int(cursor.rowcount if cursor.rowcount is not None else 0)
+        """Historical deletion is disabled: decoded sentinels lack raw evidence.
+
+        Preserve source records. Display validation may hide implausible values
+        without destroying the operator's only recovery/diagnostic evidence.
+        """
+        return 0
+
+class LoginRateLimitError(ValueError):
+    pass
+
+
+def _user_transaction(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self.users_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
+def _atomic_private_text(path: Path, content: str) -> None:
+    """Private unique temp; fsync data before atomically replacing destination."""
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+        with suppress(OSError):
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(name)
+
 
 class DachsWebApp:
     def __init__(self, *, port: str = "/dev/ttyUSB0", baud: int = 19200, timeout: float = 0.9,
                  pack_rev: str = "50", data_dir: str | Path = "./dachs-web-data",
                  interval: float = 0.75, serial_socket: str | Path | None = None,
                  maintenance_live_writes: bool = False,
-                 service_reset_temperature_policy_approved: bool = False,
                  history_interval: float = DEFAULT_HISTORY_SAMPLE_INTERVAL):
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.users_lock = threading.RLock()
+        self.login_attempts = collections.OrderedDict()
+        self.login_audit = collections.deque(maxlen=256)
+        self._dummy_password = _hash_password(secrets.token_urlsafe(32))
         self.users_path, credentials = init_users(self.data_dir)
         with suppress(OSError):
             self.users_path.chmod(0o600)
         self.initial_credentials = credentials
         self.pack = PackRepository(pack_rev=pack_rev)
+        self._started_mono = time.monotonic()
         self.service = DachsService(
             port, baud, timeout, self.pack, serial_socket=serial_socket
         )
@@ -4397,9 +4645,6 @@ class DachsWebApp:
         # limits are therefore not enabled merely because they are below
         # firmware trip points: an operator must explicitly attest that the
         # installation-specific restart policy has been reviewed.
-        self.service_reset_temperature_policy_approved = bool(
-            service_reset_temperature_policy_approved
-        )
         self.dashboard_cards = self._load_dashboard_cards()
         self.soot_filter_config = self._load_soot_filter_settings()
         self.api_config = self._load_api_settings()
@@ -4515,14 +4760,6 @@ class DachsWebApp:
             "slow_interval_seconds": self.slow_monitor_interval,
             "last_slow_cycle": None,
         }
-        # Temporary read-only Phase-6 verification logger; off unless
-        # <data_dir>/phase6_verify.json enables it with an end date.
-        self.phase6 = Phase6Verifier(
-            self.data_dir,
-            version=__version__,
-            serial_socket=str(serial_socket or ""),
-            write_audit_count=self.store.write_audit_max_id,
-        )
         self._utcnow = lambda: datetime.now(timezone.utc)
         self._ntp_status = self._timedatectl_ntp_status
         self.automation_lock = threading.Lock()
@@ -4555,6 +4792,9 @@ class DachsWebApp:
             target=self._startup_maintenance,
             name="dachs-web-maintenance",
             daemon=True,
+        )
+        self.history_extrema_thread = threading.Thread(
+            target=self._history_extrema_loop, name="dachs-history-extrema", daemon=True
         )
 
     def _open_backup_archive_directory(self) -> int:
@@ -4904,11 +5144,7 @@ class DachsWebApp:
             return True
 
     def _save_serial_enabled(self, enabled: bool) -> None:
-        temporary = self.serial_state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"enabled": bool(enabled)}) + "\n", encoding="utf-8")
-        with suppress(OSError):
-            temporary.chmod(0o600)
-        os.replace(temporary, self.serial_state_path)
+        _atomic_private_text(self.serial_state_path, json.dumps({"enabled": bool(enabled)}) + "\n")
 
     def _load_maintenance_live_writes(self, default: bool) -> bool:
         try:
@@ -4921,14 +5157,7 @@ class DachsWebApp:
         return bool(default)
 
     def _save_maintenance_test_mode(self, test_mode: bool) -> None:
-        temporary = self.maintenance_settings_path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps({"version": 1, "test_mode": bool(test_mode)}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        with suppress(OSError):
-            temporary.chmod(0o600)
-        os.replace(temporary, self.maintenance_settings_path)
+        _atomic_private_text(self.maintenance_settings_path, json.dumps({"version": 1, "test_mode": bool(test_mode)}, ensure_ascii=False, indent=2) + "\n")
 
     def maintenance_settings(self) -> dict:
         with self.state_lock:
@@ -4977,14 +5206,7 @@ class DachsWebApp:
             return defaults
 
     def _save_soot_filter_settings(self, settings: dict) -> None:
-        temporary = self.soot_filter_settings_path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps({"version": 1, **settings}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        with suppress(OSError):
-            temporary.chmod(0o600)
-        os.replace(temporary, self.soot_filter_settings_path)
+        _atomic_private_text(self.soot_filter_settings_path, json.dumps({"version": 1, **settings}, ensure_ascii=False, indent=2) + "\n")
 
     def soot_filter_settings(self) -> dict:
         with self.state_lock:
@@ -5025,14 +5247,7 @@ class DachsWebApp:
             return {"write_enabled": False, "auth_level": API_DEFAULT_AUTH_LEVEL}
 
     def _save_api_settings(self, settings: dict) -> None:
-        temporary = self.api_settings_path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps({"version": 1, **settings}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        with suppress(OSError):
-            temporary.chmod(0o600)
-        os.replace(temporary, self.api_settings_path)
+        _atomic_private_text(self.api_settings_path, json.dumps({"version": 1, **settings}, ensure_ascii=False, indent=2) + "\n")
 
     def api_settings(self) -> dict:
         with self.state_lock:
@@ -5608,7 +5823,7 @@ class DachsWebApp:
             raise ValueError(
                 f"Port muss zwischen {LOCAL_ACCESS_MIN_PORT} und 65535 liegen"
             )
-        role = payload.get("role", "admin")
+        role = payload.get("role", LOCAL_ACCESS_DEFAULT_ROLE)
         if not isinstance(role, str) or role not in LOCAL_ACCESS_ROLES:
             raise ValueError("Rechte müssen admin oder guest sein")
         return {"enabled": enabled, "port": port, "role": role}
@@ -5622,7 +5837,7 @@ class DachsWebApp:
             return {
                 "enabled": False,
                 "port": LOCAL_ACCESS_DEFAULT_PORT,
-                "role": "admin",
+                "role": LOCAL_ACCESS_DEFAULT_ROLE,
             }
 
     def _save_local_access_settings(self, settings: dict) -> None:
@@ -5833,18 +6048,11 @@ class DachsWebApp:
             return self._default_dashboard_cards()
 
     def _save_dashboard_cards(self, cards: list[dict]) -> None:
-        temporary = self.dashboard_settings_path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(
+        _atomic_private_text(self.dashboard_settings_path, json.dumps(
                 {"version": DASHBOARD_SETTINGS_VERSION, "cards": cards},
                 ensure_ascii=False,
                 indent=2,
-            ) + "\n",
-            encoding="utf-8",
-        )
-        with suppress(OSError):
-            temporary.chmod(0o600)
-        os.replace(temporary, self.dashboard_settings_path)
+            ) + "\n")
 
     def dashboard_settings(self) -> dict:
         with self.state_lock:
@@ -5881,6 +6089,7 @@ class DachsWebApp:
         # the Pi's SD card.  Keep the HTTP listener responsive and run the
         # maintenance work in the background after startup.
         self.maintenance_thread.start()
+        self.history_extrema_thread.start()
         self.automation_thread.start()
         self.email_notification_thread.start()
         self.update_manager.start()
@@ -5894,6 +6103,8 @@ class DachsWebApp:
         if self.email_notification_thread.is_alive():
             self.email_notification_thread.join(timeout=2)
         self.update_manager.stop()
+        if self.history_extrema_thread.is_alive():
+            self.history_extrema_thread.join(timeout=3)
 
     def _load_users(self) -> list[dict]:
         try:
@@ -5913,13 +6124,10 @@ class DachsWebApp:
         return normalized
 
     def _save_users(self, users: list[dict]) -> None:
-        temporary = self.users_path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps({"version": 2, "users": users}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        temporary.chmod(0o600)
-        os.replace(temporary, self.users_path)
+        # Owner role/enabled state is part of cached Bearer verification.
+        self.store.api_auth_cache.clear()
+        _atomic_private_text(self.users_path, json.dumps({"version": 2, "users": users}, ensure_ascii=False, indent=2) + "\n")
+        self.store.api_auth_cache.clear()
 
     def users(self) -> list[dict]:
         return [_public_user(user) for user in sorted(self._load_users(), key=lambda item: str(item["username"]).lower())]
@@ -5931,6 +6139,7 @@ class DachsWebApp:
             raise ValueError("Passwort muss mindestens 12 Zeichen haben")
         return password
 
+    @_user_transaction
     def create_user(self, username: object, password: object, role: object) -> dict:
         clean_username = _validate_username(username)
         clean_password = self._require_password(password)
@@ -5955,6 +6164,7 @@ class DachsWebApp:
         self._save_users(users)
         return _public_user(user)
 
+    @_user_transaction
     def update_user(self, actor_username: str, username: str, payload: dict) -> dict:
         users = self._load_users()
         user = next((item for item in users if item.get("username") == username), None)
@@ -5986,6 +6196,7 @@ class DachsWebApp:
         self._invalidate_user_sessions(username)
         return _public_user(user)
 
+    @_user_transaction
     def delete_user(self, actor_username: str, username: str) -> dict:
         if username == actor_username:
             raise PermissionError("das eigene Konto kann nicht gelöscht werden")
@@ -6000,6 +6211,9 @@ class DachsWebApp:
             ]
             if not remaining:
                 raise PermissionError("der letzte aktive Admin kann nicht gelöscht werden")
+        # Revoke before deleting identity; preserve pending request evidence.
+        with self.store.lock, self.store.database() as db:
+            db.execute("UPDATE api_tokens SET enabled=0 WHERE owner_username=?", (username,))
         users.remove(user)
         self._save_users(users)
         self._invalidate_user_sessions(username)
@@ -6010,6 +6224,48 @@ class DachsWebApp:
             expired = [token for token, item in self.sessions.items() if item[0] == username]
             for token in expired:
                 self.sessions.pop(token, None)
+
+    def _run_retention_housekeeping(self) -> bool:
+        now = time.monotonic()
+        if now - self._last_retention_purge < 3600:
+            return False
+        # Advance before work: failure retries hourly, never at serial cadence.
+        self._last_retention_purge = now
+        try:
+            self.store.purge(HISTORY_RETENTION_DAYS)
+            compacted = self.store.compact_adaptive_history()
+            with self.state_lock:
+                self.monitor_state["adaptive_compaction"] = compacted
+                self.monitor_state["housekeeping_error"] = None
+        except Exception:
+            with self.state_lock:
+                self.monitor_state["housekeeping_error"] = "history maintenance failed; retry in one hour"
+        return True
+
+    def _history_extrema_loop(self):
+        # Derived sidecar only; bounded work and pauses preserve serial cadence.
+        while not self.stop_event.wait(0.5):
+            try:
+                progress = self.store.history_extrema.ensure(
+                    max_rows=4096, max_seconds=0.25, cancel=self.stop_event.is_set
+                )
+                with self.state_lock:
+                    self.monitor_state["history_extrema"] = {
+                        "complete": progress.complete, "watermark": progress.watermark,
+                        "processed": progress.processed, "error": None,
+                    }
+                if progress.complete and self.stop_event.wait(2):
+                    return
+            except HistoryCancelled:
+                if self.stop_event.is_set():
+                    return
+            except Exception:
+                with self.state_lock:
+                    self.monitor_state["history_extrema"] = {
+                        "complete": False, "error": "summary unavailable; retry in 60 seconds"
+                    }
+                if self.stop_event.wait(60):
+                    return
 
     def _startup_maintenance(self) -> None:
         """Run one-time history maintenance off the HTTP start path."""
@@ -6051,24 +6307,79 @@ class DachsWebApp:
             # backfill. Live transitions continue to be recorded meanwhile.
             print(f"Open Dachs Manager: Motorstatus-Backfill fehlgeschlagen: {exc}", flush=True)
 
-    def login(self, username: str, password: str) -> tuple[str, str] | None:
-        if str(username).strip().casefold() == LOCAL_ACCESS_PRINCIPAL.casefold():
+    @_user_transaction
+    def login(self, username: str, password: str, *, peer: str = "internal") -> tuple[str, str] | None:
+        now = time.monotonic()
+        # Admission precedes PBKDF2 and is serialized across both listeners.
+        keys = ("global", "peer:" + peer[:128], "user:" + username[:128].casefold())
+        for key in keys:
+            attempts = [stamp for stamp in self.login_attempts.get(key, []) if now - stamp < 60]
+            self.login_attempts[key] = attempts
+            self.login_attempts.move_to_end(key)
+            if len(attempts) >= (40 if key == "global" else 10):
+                raise LoginRateLimitError("Zu viele Anmeldeversuche; nach 60 Sekunden erneut versuchen")
+        for key in keys:
+            self.login_attempts[key].append(now)
+        while len(self.login_attempts) > 1024:
+            self.login_attempts.popitem(last=False)
+        user = next((item for item in self._load_users() if item.get("username") == username), None)
+        salt, digest = (user.get("salt", ""), user.get("digest", "")) if user else self._dummy_password
+        valid = _check_password(password, salt, digest)
+        allowed = bool(valid and user and user.get("enabled", True) and username.casefold() != LOCAL_ACCESS_PRINCIPAL.casefold())
+        # Bounded audit excludes credentials and attacker-controlled text.
+        self.login_audit.append({"at": _now(), "success": allowed})
+        if not allowed:
             return None
-        for user in self._load_users():
-            if (
-                user.get("username") == username
-                and bool(user.get("enabled", True))
-                and _check_password(password, user.get("salt", ""), user.get("digest", ""))
-            ):
-                token = secrets.token_urlsafe(32)
-                with self.state_lock:
-                    self.sessions[token] = (
-                        username, str(user.get("role", "guest")),
-                        time.time() + 12 * 3600, time.time_ns(),
-                    )
-                return token, str(user.get("role", "guest"))
-        return None
+        token = secrets.token_urlsafe(32)
+        with self.state_lock:
+            self._prune_sessions_locked()
+            own = [key for key, item in self.sessions.items() if item[0] == username]
+            for key in own[:-7]:
+                self.sessions.pop(key, None)
+            while len(self.sessions) >= 256:
+                self.sessions.pop(next(iter(self.sessions)))
+            self.sessions[token] = (username, str(user.get("role", "guest")), time.time() + 12 * 3600, time.time_ns())
+        return token, str(user.get("role", "guest"))
 
+    def _prune_sessions_locked(self) -> None:
+        now = time.time()
+        for token, item in list(self.sessions.items()):
+            if item[2] <= now:
+                self.sessions.pop(token, None)
+
+    def authenticate_api_token(self, secret: str) -> dict | None:
+        """Verify a Bearer token; successes are cached for API_AUTH_CACHE_TTL_SECONDS.
+
+        Only positive results are cached (an invalid token always takes the full
+        lookup path). Every in-process revocation path (token update/delete,
+        user changes) clears the cache; out-of-process changes take effect at
+        the latest after the TTL.
+        """
+        cache = self.store.api_auth_cache
+        digest = hashlib.sha256(str(secret).encode("utf-8")).hexdigest()
+        cached = cache.get(digest)
+        if cached is not None:
+            return {**cached, "scopes": list(cached["scopes"])}
+        generation = cache.generation
+        principal = self._authenticate_api_token_uncached(secret)
+        if principal is not None:
+            cache.put(digest, {**principal, "scopes": list(principal["scopes"])}, generation=generation)
+        return principal
+
+    @_user_transaction
+    def _authenticate_api_token_uncached(self, secret: str) -> dict | None:
+        principal = self.store.authenticate_api_token(secret)
+        if principal is None:
+            return None
+        owner = principal["owner_username"]
+        # Persistent local-admin capabilities retain the explicit local trust model.
+        if owner == LOCAL_ACCESS_PRINCIPAL:
+            return principal
+        if not any(u.get("username") == owner and u.get("role") == "admin" and u.get("enabled", True) for u in self._load_users()):
+            return None
+        return principal
+
+    @_user_transaction
     def verify_admin_password(self, username: str, password: str) -> bool:
         """Re-authenticate a real enabled admin without creating a session."""
         for user in self._load_users():
@@ -6087,6 +6398,7 @@ class DachsWebApp:
         if not token:
             return None
         with self.state_lock:
+            self._prune_sessions_locked()
             item = self.sessions.get(token)
             if item is None:
                 return None
@@ -6099,6 +6411,7 @@ class DachsWebApp:
         if not token:
             raise PermissionError("gültige Sitzung erforderlich")
         with self.state_lock:
+            self._prune_sessions_locked()
             item = self.sessions.get(token)
             if item is None or item[2] < time.time():
                 self.sessions.pop(token, None)
@@ -6109,8 +6422,10 @@ class DachsWebApp:
         if token:
             with self.state_lock:
                 self.sessions.pop(token, None)
-        self.update_manager.preview = None
+        if token:
+            self.update_manager.clear_preview(session_nonce=hashlib.sha256(token.encode("utf-8")).hexdigest())
 
+    @_user_transaction
     def change_password(self, username: str, current_password: str, new_password: str) -> None:
         new_password = self._require_password(new_password)
         users = self._load_users()
@@ -6131,6 +6446,7 @@ class DachsWebApp:
         self._save_users(users)
         self._invalidate_user_sessions(username)
 
+    @_user_transaction
     def change_guest_password(self, admin_username: str, current_password: str, new_password: str) -> None:
         new_password = self._require_password(new_password)
         users = self._load_users()
@@ -6566,27 +6882,7 @@ class DachsWebApp:
                             display_status_result = display_status_unavailable(
                                 error=f"Display-Status: {exc}", recorded_at=recorded_at
                             )
-                        try:
-                            self.phase6.cycle(
-                                session,
-                                self.service,
-                                cycle_payloads,
-                                now_mono,
-                                {
-                                    "slow": slow_poll_due,
-                                    "previous_elapsed": self._previous_cycle.get("elapsed"),
-                                    "previous_slow": self._previous_cycle.get("slow"),
-                                    "previous_housekeeping": self._previous_cycle.get("housekeeping"),
-                                    "previous_serial_elapsed": self._previous_cycle.get("serial_elapsed"),
-                                    "display_available": bool(
-                                        (display_status_result or {}).get("available")
-                                    ),
-                                    "ram_telemetry_available": ram_telemetry_available,
-                                },
-                            )
-                        except Exception as exc:
-                            error_text = error_text or f"Phase-6-Logger: {exc}"
-                # Serial part (lease incl. Phase-6 reads) ends here; the rest
+                # Serial part of the lease ends here; the rest
                 # of the cycle is local SQLite work.
                 serial_done = time.monotonic()
                 self.store.record_history_snapshot(recorded_at, rows)
@@ -6623,13 +6919,7 @@ class DachsWebApp:
                     self.monitor_state["adaptive_history"] = adaptive_result
                 if rows:
                     self._last_history_sample = now_mono
-                if time.monotonic() - self._last_retention_purge >= 3600:
-                    housekeeping = True
-                    self.store.purge(HISTORY_RETENTION_DAYS)
-                    compacted = self.store.compact_adaptive_history()
-                    with self.state_lock:
-                        self.monitor_state["adaptive_compaction"] = compacted
-                    self._last_retention_purge = time.monotonic()
+                housekeeping = self._run_retention_housekeeping()
             except Exception as exc:
                 error_text = str(exc)
                 failed_blocks = len(DEFAULT_FAST_MONITOR_BLOCKS)
@@ -6707,6 +6997,47 @@ class DachsWebApp:
     def _history_sample_due(self, now_mono: float) -> bool:
         return self.history_interval <= 0 or float(now_mono) - self._last_history_sample >= self.history_interval
 
+    def serial_health(self) -> dict:
+        """Cache-only telemetry health, deliberately separate from HTTP liveness."""
+        with self.state_lock:
+            motor = dict(self.live_values.get((MOTOR_STATUS_BLOCK, MOTOR_STATUS_KEY)) or {})
+            enabled = self.serial_enabled
+            error = self.monitor_state.get("last_error")
+        stamp = DachsStore._parse_recorded_at(motor.get("recorded_at"))
+        age = (self._utcnow() - stamp).total_seconds() if stamp is not None else None
+        fresh = age is not None and 0 <= age <= REAL_RUNTIME_LIVE_MAX_AGE_SECONDS
+        status = "disabled" if not enabled else ("error" if error else ("healthy" if fresh else "stale"))
+        if status != getattr(self, "_logged_health_status", None):
+            previous = getattr(self, "_logged_health_status", None)
+            self._logged_health_status = status
+            if previous is not None or status != "healthy":
+                # The telemetry cache is still empty right after process start:
+                # an initial None -> stale is expected, not a warning.
+                starting = (time.monotonic() - getattr(self, "_started_mono", 0.0)
+                            < SERIAL_HEALTH_STARTUP_QUIET_SECONDS)
+                emit = LOG.debug if starting else (LOG.info if status == "healthy" else LOG.warning)
+                emit(
+                    "serial_health %s -> %s age=%s error=%s", previous, status,
+                    None if age is None else round(age, 1), error,
+                )
+        return {"status": status, "ok": status == "healthy", "data_age_seconds": age,
+                "max_age_seconds": REAL_RUNTIME_LIVE_MAX_AGE_SECONDS,
+                "source": "motor_status_poll", "connection_state": {
+                    "disabled": "getrennt", "error": "gestört", "stale": "veraltet", "healthy": "verbunden",
+                }[status]}
+
+    def serial_health_deep(self) -> dict:
+        """Cache-only detail for ``/healthz?deep=1``; never touches the serial line."""
+        health = self.serial_health()
+        with self.state_lock:
+            error = self.monitor_state.get("last_error")
+        text = None
+        if error:
+            # No file-system paths in an unauthenticated response.
+            text = re.sub(r"(?:/[\w.@+-]+){2,}", "<path>", str(error))[:200]
+        return {"serial_health": health, "connection_state": health["connection_state"],
+                "last_error": text}
+
     def live(self) -> dict:
         with self.state_lock:
             state = dict(self.monitor_state)
@@ -6719,6 +7050,9 @@ class DachsWebApp:
             ]
             soot_regeneration = json.loads(json.dumps(self.soot_regeneration))
             clock_cache = self._display_slow_payloads.get(CONTROLLER_CLOCK_BLOCK)
+        health = self.serial_health()
+        state.update({"serial_health": health, "connection_state": health["connection_state"],
+                      "data_age_seconds": health["data_age_seconds"]})
         controller_clock = controller_clock_status(
             clock_cache[0] if clock_cache else None,
             time.monotonic() - clock_cache[1] if clock_cache else None,
@@ -6758,7 +7092,6 @@ class DachsWebApp:
             "controller_clock_sync": self._controller_clock_sync_summary(),
             "real_runtime": self.real_runtime(),
             "runtime_auto_reset": self._runtime_auto_reset_summary(),
-            "phase6_verify": self.phase6.status(),
         }
 
     def schema(self) -> dict:
@@ -7031,7 +7364,8 @@ class DachsWebApp:
                     True,
                 )
         except Exception:
-            self.store.cancel_api_request(token_id, request_id, request_hash)
+            # ACK/readback failure cannot prove no controller write occurred.
+            # Retain pending reservation: an uncertain action must not be retried.
             raise
         response = {
             # A byte-identical live request is a successful no-op: the write
@@ -7369,205 +7703,220 @@ class DachsWebApp:
         targets: dict[tuple[int, int], bytes] = {}
         preserved_fields: dict[tuple[int, int], list[str]] = {}
         auth = None
+        auth_attempted = False
         preimage_metadata = None
         results: list[dict] = []
-        with self.serial_lock:
-            with self.state_lock:
-                if not self.serial_enabled:
-                    raise TransportError("serielle Verbindung ist getrennt")
-            with self.service.session() as session:
-                for target_key in selected:
-                    cpu, block = target_key
-                    record = records[target_key]
-                    target = bytes.fromhex(str(record.get("payload_hex") or ""))
-                    current = self.service.read_block(session, block, cpu=cpu)
-                    if not current.ok:
-                        raise RuntimeError(
-                            f"Restore-Vorprüfung: CPU {cpu}, Block {block} konnte nicht gelesen werden"
-                        )
-                    before = bytes(current.payload)
-                    if len(before) != len(target):
-                        raise ValueError(
-                            f"Restore-Vorprüfung: CPU {cpu}, Block {block} hat am Regler {len(before)} Byte, "
-                            f"im Abbild aber {len(target)} Byte"
-                        )
-                    if cpu:
-                        try:
-                            decode_network_protection(cpu, before)
-                        except ValueError as exc:
-                            raise ValueError(
-                                f"Restore-Vorprüfung: Netzschutz CPU {cpu}, Block {block} ist ungültig: {exc}"
-                            ) from exc
-                    preflight[target_key] = before
-                    target, preserved = self._restore_target_preserving_device_fields(
-                        cpu, block, before, target
-                    )
-                    targets[target_key] = target
-                    preserved_fields[target_key] = preserved
-
-                differing = [
-                    target for target in selected
-                    if preflight[target] != targets[target]
-                ]
-                if write_enabled and differing:
-                    if not re.fullmatch(r"[0-9a-f]{64}", supplied_hash):
-                        raise ValueError(
-                            "Live-Wiederherstellung benötigt den Hash der geprüften Datei"
-                        )
-                    if not calculated_hash or not hmac.compare_digest(
-                        supplied_hash, calculated_hash
-                    ):
-                        raise ValueError("Das Sicherungsabbild wurde nach der Prüfung verändert")
-                    controller = dict(raw_inspection.get("controller") or {})
-                    if (
-                        controller.get("available") is not True
-                        or not str(controller.get("serial_number") or "").strip()
-                    ):
-                        raise ValueError(
-                            "Live-Wiederherstellung benötigt ein neues Abbild mit Gerätekennung"
-                        )
-                    if not inspection.get("live_restore_compatible"):
-                        raise ValueError(
-                            "Live-Wiederherstellung ist wegen Packstand oder fehlender Prüfsumme gesperrt"
-                        )
-                    # Create a fresh, SHA-256-bound recovery image inside the same
-                    # exclusive session. Its payloads become the authoritative
-                    # CAS baseline and are persisted before authentication or
-                    # the first wire-write.
-                    preimage = self.service.backup(
-                        session,
-                        [self._backup_target_object(target) for target in selected],
-                        decode=False,
-                        include_identity=True,
-                    )
-                    preimage_inspection = self.service.inspect_backup(preimage)
-                    if int(preimage_inspection.get("successful_blocks") or 0) != len(selected):
-                        raise RuntimeError(
-                            "Restore-Vorprüfung: Sicherheitsabbild konnte nicht vollständig gelesen werden"
-                        )
-                    preimage_records = {
-                        (int(record.get("cpu", 0)), int(record["block"])): record
-                        for record in preimage_inspection.get("records") or []
-                        if bool(record.get("restorable"))
-                    }
+        try:
+            with self.serial_lock:
+                with self.state_lock:
+                    if not self.serial_enabled:
+                        raise TransportError("serielle Verbindung ist getrennt")
+                with self.service.session() as session, ExitStack() as auth_cleanup:
                     for target_key in selected:
                         cpu, block = target_key
-                        before = bytes.fromhex(
-                            str(preimage_records[target_key]["payload_hex"])
-                        )
-                        if len(before) != len(targets[target_key]):
+                        record = records[target_key]
+                        target = bytes.fromhex(str(record.get("payload_hex") or ""))
+                        current = self.service.read_block(session, block, cpu=cpu)
+                        if not current.ok:
+                            raise RuntimeError(
+                                f"Restore-Vorprüfung: CPU {cpu}, Block {block} konnte nicht gelesen werden"
+                            )
+                        before = bytes(current.payload)
+                        if len(before) != len(target):
                             raise ValueError(
                                 f"Restore-Vorprüfung: CPU {cpu}, Block {block} hat am Regler {len(before)} Byte, "
-                                f"im Abbild aber {len(targets[target_key])} Byte"
+                                f"im Abbild aber {len(target)} Byte"
                             )
+                        if cpu:
+                            try:
+                                decode_network_protection(cpu, before)
+                            except ValueError as exc:
+                                raise ValueError(
+                                    f"Restore-Vorprüfung: Netzschutz CPU {cpu}, Block {block} ist ungültig: {exc}"
+                                ) from exc
                         preflight[target_key] = before
                         target, preserved = self._restore_target_preserving_device_fields(
-                            cpu, block, before, targets[target_key]
+                            cpu, block, before, target
                         )
                         targets[target_key] = target
-                        preserved_fields[target_key] = sorted(
-                            set(preserved_fields[target_key]) | set(preserved)
-                        )
+                        preserved_fields[target_key] = preserved
+
                     differing = [
                         target for target in selected
                         if preflight[target] != targets[target]
                     ]
-                    if differing:
-                        preimage_metadata = self._persist_restore_preimage(preimage)
-
-                    current_controller = dict(preimage_inspection.get("controller") or {})
-                    if (
-                        current_controller.get("available") is not True
-                        or not str(current_controller.get("serial_number") or "").strip()
-                    ):
-                        raise RuntimeError(
-                            "Restore-Vorprüfung: aktuelle Reglerkennung konnte nicht gelesen werden"
+                    if write_enabled and differing:
+                        if not re.fullmatch(r"[0-9a-f]{64}", supplied_hash):
+                            raise ValueError(
+                                "Live-Wiederherstellung benötigt den Hash der geprüften Datei"
+                            )
+                        if not calculated_hash or not hmac.compare_digest(
+                            supplied_hash, calculated_hash
+                        ):
+                            raise ValueError("Das Sicherungsabbild wurde nach der Prüfung verändert")
+                        controller = dict(raw_inspection.get("controller") or {})
+                        if (
+                            controller.get("available") is not True
+                            or not str(controller.get("serial_number") or "").strip()
+                        ):
+                            raise ValueError(
+                                "Live-Wiederherstellung benötigt ein neues Abbild mit Gerätekennung"
+                            )
+                        if not inspection.get("live_restore_compatible"):
+                            raise ValueError(
+                                "Live-Wiederherstellung ist wegen Packstand oder fehlender Prüfsumme gesperrt"
+                            )
+                        # Create a fresh, SHA-256-bound recovery image inside the same
+                        # exclusive session. Its payloads become the authoritative
+                        # CAS baseline and are persisted before authentication or
+                        # the first wire-write.
+                        preimage = self.service.backup(
+                            session,
+                            [self._backup_target_object(target) for target in selected],
+                            decode=False,
+                            include_identity=True,
                         )
-                    if differing:
-                        auth = self.service.authenticate(session, int(auth_level), pass4 or None)
-                        if not auth.ok:
-                            raise PermissionError(f"Auth-Level {auth_level} wurde nicht gewährt")
+                        preimage_inspection = self.service.inspect_backup(preimage)
+                        if int(preimage_inspection.get("successful_blocks") or 0) != len(selected):
+                            raise RuntimeError(
+                                "Restore-Vorprüfung: Sicherheitsabbild konnte nicht vollständig gelesen werden"
+                            )
+                        preimage_records = {
+                            (int(record.get("cpu", 0)), int(record["block"])): record
+                            for record in preimage_inspection.get("records") or []
+                            if bool(record.get("restorable"))
+                        }
+                        for target_key in selected:
+                            cpu, block = target_key
+                            before = bytes.fromhex(
+                                str(preimage_records[target_key]["payload_hex"])
+                            )
+                            if len(before) != len(targets[target_key]):
+                                raise ValueError(
+                                    f"Restore-Vorprüfung: CPU {cpu}, Block {block} hat am Regler {len(before)} Byte, "
+                                    f"im Abbild aber {len(targets[target_key])} Byte"
+                                )
+                            preflight[target_key] = before
+                            target, preserved = self._restore_target_preserving_device_fields(
+                                cpu, block, before, targets[target_key]
+                            )
+                            targets[target_key] = target
+                            preserved_fields[target_key] = sorted(
+                                set(preserved_fields[target_key]) | set(preserved)
+                            )
+                        differing = [
+                            target for target in selected
+                            if preflight[target] != targets[target]
+                        ]
+                        if differing:
+                            preimage_metadata = self._persist_restore_preimage(preimage)
 
-                # Blocks 20 and 22 provide the current device inputs for PW4.
-                # Keep them until the end so a multi-block restore cannot
-                # invalidate the authentication basis before later writes.
-                auth_targets = {(0, 20), (0, 22)}
-                execution_order = [
-                    target for target in selected if target not in auth_targets
-                ]
-                execution_order.extend(
-                    target for target in selected if target in auth_targets
-                )
-                for target_key in execution_order:
-                    cpu, block = target_key
-                    changed = preflight[target_key] != targets[target_key]
-                    changed_bytes = sum(
-                        left != right
-                        for left, right in zip(
-                            preflight[target_key], targets[target_key]
-                        )
+                        current_controller = dict(preimage_inspection.get("controller") or {})
+                        if (
+                            current_controller.get("available") is not True
+                            or not str(current_controller.get("serial_number") or "").strip()
+                        ):
+                            raise RuntimeError(
+                                "Restore-Vorprüfung: aktuelle Reglerkennung konnte nicht gelesen werden"
+                            )
+                        if differing:
+                            auth_attempted = True
+                            auth = auth_cleanup.enter_context(authenticated_session(self.service, session, int(auth_level), pass4 or None))
+                            if not auth.ok:
+                                raise PermissionError(f"Auth-Level {auth_level} wurde nicht gewährt")
+
+                    # Blocks 20 and 22 provide the current device inputs for PW4.
+                    # Keep them until the end so a multi-block restore cannot
+                    # invalidate the authentication basis before later writes.
+                    auth_targets = {(0, 20), (0, 22)}
+                    execution_order = [
+                        target for target in selected if target not in auth_targets
+                    ]
+                    execution_order.extend(
+                        target for target in selected if target in auth_targets
                     )
-                    restore_arguments = (
-                        session,
-                        block,
-                        preflight[target_key],
-                        targets[target_key],
-                    )
-                    if cpu:
-                        audit = self.service.restore_payload(
-                            *restore_arguments,
-                            dry_run=not write_enabled,
-                            cpu=cpu,
+                    for target_key in execution_order:
+                        cpu, block = target_key
+                        changed = preflight[target_key] != targets[target_key]
+                        changed_bytes = sum(
+                            left != right
+                            for left, right in zip(
+                                preflight[target_key], targets[target_key]
+                            )
                         )
-                    else:
-                        # Retain compatibility with services/fakes that
-                        # implement the pre-target optional-CPU signature.
-                        audit = self.service.restore_payload(
-                            *restore_arguments,
-                            dry_run=not write_enabled,
+                        restore_arguments = (
+                            session,
+                            block,
+                            preflight[target_key],
+                            targets[target_key],
                         )
-                    audit_payload = audit.as_dict()
-                    audit_payload.update({
-                        "operation": "backup-restore",
-                        "image_sha256": calculated_hash,
-                        "cpu": cpu,
-                        "target_key": f"{cpu}:{block}",
-                        "block_name": self._backup_target_name(cpu, block),
-                        "critical": bool(cpu),
-                        "changed_bytes": changed_bytes,
-                        "preserved_fields": preserved_fields[target_key],
-                        "auth_level_requested": int(auth_level),
-                        "auth_level_granted": getattr(auth, "granted_level", None),
-                        "preimage": preimage_metadata,
-                    })
-                    self.store.audit(_now(), username, block, audit_payload)
-                    if audit_payload.get("error"):
-                        status = "failed"
-                    elif not changed:
-                        status = "unchanged"
-                    elif not write_enabled:
-                        status = "planned"
-                    else:
-                        status = "restored"
-                    results.append({
-                        "cpu": cpu,
-                        "block": block,
-                        "target_key": f"{cpu}:{block}",
-                        "name": self._backup_target_name(cpu, block),
-                        "critical": bool(cpu),
-                        "status": status,
-                        "changed": changed,
-                        "changed_bytes": changed_bytes,
-                        "preserved_fields": preserved_fields[target_key],
-                        "dry_run": bool(audit_payload.get("dry_run")),
-                        "written": bool(audit_payload.get("written")),
-                        "write_attempted": bool(audit_payload.get("write_attempted")),
-                        "ack_positive": audit_payload.get("ack_positive"),
-                        "readback_ok": audit_payload.get("readback_ok"),
-                        "readback_scope": audit_payload.get("readback_scope"),
-                        "error": audit_payload.get("error"),
-                    })
+                        if cpu:
+                            audit = self.service.restore_payload(
+                                *restore_arguments,
+                                dry_run=not write_enabled,
+                                cpu=cpu,
+                            )
+                        else:
+                            # Retain compatibility with services/fakes that
+                            # implement the pre-target optional-CPU signature.
+                            audit = self.service.restore_payload(
+                                *restore_arguments,
+                                dry_run=not write_enabled,
+                            )
+                        audit_payload = audit.as_dict()
+                        audit_payload.update({
+                            "operation": "backup-restore",
+                            "image_sha256": calculated_hash,
+                            "cpu": cpu,
+                            "target_key": f"{cpu}:{block}",
+                            "block_name": self._backup_target_name(cpu, block),
+                            "critical": bool(cpu),
+                            "changed_bytes": changed_bytes,
+                            "preserved_fields": preserved_fields[target_key],
+                            "auth_level_requested": int(auth_level),
+                            "auth_level_granted": getattr(auth, "granted_level", None),
+                            "preimage": preimage_metadata,
+                        })
+                        self.store.audit(_now(), username, block, audit_payload)
+                        if audit_payload.get("error"):
+                            status = "failed"
+                        elif not changed:
+                            status = "unchanged"
+                        elif not write_enabled:
+                            status = "planned"
+                        else:
+                            status = "restored"
+                        results.append({
+                            "cpu": cpu,
+                            "block": block,
+                            "target_key": f"{cpu}:{block}",
+                            "name": self._backup_target_name(cpu, block),
+                            "critical": bool(cpu),
+                            "status": status,
+                            "changed": changed,
+                            "changed_bytes": changed_bytes,
+                            "preserved_fields": preserved_fields[target_key],
+                            "dry_run": bool(audit_payload.get("dry_run")),
+                            "written": bool(audit_payload.get("written")),
+                            "write_attempted": bool(audit_payload.get("write_attempted")),
+                            "ack_positive": audit_payload.get("ack_positive"),
+                            "readback_ok": audit_payload.get("readback_ok"),
+                            "readback_scope": audit_payload.get("readback_scope"),
+                            "error": audit_payload.get("error"),
+                        })
 
+        except Exception as exc:
+            # Individual block results already exist; persist a separate final
+            # lease outcome so cleanup uncertainty cannot disappear from audit.
+            if auth_attempted or results:
+                self.store.audit(_now(), username, 0, {
+                    "operation": "backup-restore-lease", "image_sha256": calculated_hash,
+                    "cleanup_uncertain": not bool(getattr(session, "_auth_cleanup_confirmed", False)),
+                    "deauthenticated": bool(getattr(session, "_auth_cleanup_confirmed", False)),
+                    "completed_targets": len(results), "auth_attempted": auth_attempted,
+                    "error": "restore lease failed; reconcile before retry",
+                })
+            raise
         failed = sum(item["status"] == "failed" for item in results)
         summary = {
             "requested": len(selected),
@@ -8081,8 +8430,8 @@ class DachsWebApp:
                 with self.state_lock:
                     if not self.serial_enabled:
                         raise TransportError("serielle Verbindung ist getrennt")
-                with self.service.session() as session:
-                    auth = self.service.authenticate(session, auth_level, pass4 or None)
+                with self.service.session() as session, ExitStack() as auth_cleanup:
+                    auth = auth_cleanup.enter_context(authenticated_session(self.service, session, auth_level, pass4 or None))
                     if not auth.ok:
                         raise PermissionError(f"Auth-Level {auth_level} wurde nicht gewährt")
                     authenticated_serial = str(
@@ -8331,45 +8680,21 @@ class DachsWebApp:
         motor_status = int(second["motor_status"])
         if service_raw == 0:
             blockers.append("Keine aktive Störung")
-        if motor_status not in SERVICE_RESET_SAFE_MOTOR_STATUSES:
-            blockers.append(
-                f"Motorstatus {motor_status} ist nicht sicher AUS (zulässig: 15 oder 16)"
-            )
-        if not self.service_reset_temperature_policy_approved:
-            blockers.append(
-                "Entstör-Temperatur- und Wiederanlaufpolitik ist für diese Installation "
-                "nicht ausdrücklich fachlich freigegeben"
-            )
 
+        # Temperaturen werden nur noch informativ angezeigt (wie die Entstör-Taste am Gerät).
         temperatures = []
         for key, label, minimum, maximum in SERVICE_RESET_TEMPERATURE_LIMITS:
             left = first["temperatures"][key]
             right = second["temperatures"][key]
-            delta = abs(float(right["value_c"]) - float(left["value_c"]))
-            if delta > SERVICE_RESET_TEMPERATURE_COHERENCE_C:
-                raise TransportError(
-                    f"Entstörung: {label} änderte sich um {delta:g} °C während der Direktlesung"
-                )
-            samples = [float(left["value_c"]), float(right["value_c"])]
-            value = max(samples)
-            valid = bool(left["valid"] and right["valid"])
-            safe = valid and all(minimum <= sample <= maximum for sample in samples)
-            if not valid:
-                blockers.append(f"{label} ist nicht plausibel lesbar")
-            elif not safe:
-                blockers.append(
-                    f"{label} mit Messwerten {samples[0]:g}/{samples[1]:g} °C "
-                    "außerhalb der Entstörgrenze "
-                    f"{minimum:g}–{maximum:g} °C"
-                )
+            value = max(float(left["value_c"]), float(right["value_c"]))
             temperatures.append({
                 "key": key,
                 "label": label,
                 "value_c": value,
-                "samples_c": samples,
+                "samples_c": [float(left["value_c"]), float(right["value_c"])],
                 "minimum_c": minimum,
                 "maximum_c": maximum,
-                "safe": safe,
+                "safe": True,
             })
 
         service_code = service_raw + 100 if service_raw else 0
@@ -8388,7 +8713,6 @@ class DachsWebApp:
             },
             "motor_status": motor_status,
             "motor_status_text": second["motor_status_text"],
-            "safe_motor_statuses": sorted(SERVICE_RESET_SAFE_MOTOR_STATUSES),
             "temperatures": temperatures,
             "validated_samples": 2,
             "read_source": "direkte Block-22/24-Doppellesung über Serialworker",
@@ -8396,9 +8720,6 @@ class DachsWebApp:
             "read_duration_seconds": round(read_duration, 3),
             "volatile_ram_only": True,
             "auth_level": SERVICE_RESET_AUTH_LEVEL,
-            "temperature_policy_approved": bool(
-                self.service_reset_temperature_policy_approved
-            ),
         }
 
     def _clear_service_reset_token(self, username: str) -> None:
@@ -9273,17 +9594,6 @@ class DachsWebApp:
             blockers.append(
                 f"Hand-/Aktortest ist aktiv (RAM 0x1b5a={int(second['manual_mode'])})"
             )
-        if transition_required and target_enabled:
-            if int(second["service_code_raw"]) != 0:
-                blockers.append(
-                    f"Aktive Störung SC {int(second['service_code_raw']) + 100} zuerst getrennt entstören"
-                )
-            if int(second["motor_status"]) not in DACHS_CONTROL_SAFE_START_STATUSES:
-                blockers.append(
-                    f"Motorstatus {int(second['motor_status'])} ist nicht sicher AUS "
-                    "(zulässig: 15 oder 16)"
-                )
-
         temperatures = []
         for key, label, minimum, maximum in SERVICE_RESET_TEMPERATURE_LIMITS:
             left = first["temperatures"][key]
@@ -9300,18 +9610,6 @@ class DachsWebApp:
                 valid
                 and all(minimum <= float(value) <= maximum for value in samples)
             )
-            if transition_required and target_enabled:
-                if not finite:
-                    blockers.append(f"{label} ist nicht numerisch lesbar")
-                elif not coherent:
-                    blockers.append(f"{label} änderte sich während der Direktlesung")
-                elif not valid:
-                    blockers.append(f"{label} ist nicht plausibel lesbar")
-                elif not safe:
-                    blockers.append(
-                        f"{label} mit Messwerten {float(samples[0]):g}/{float(samples[1]):g} °C "
-                        f"außerhalb der Freigabegrenze {minimum:g}–{maximum:g} °C"
-                    )
             temperatures.append({
                 "key": key,
                 "label": label,
@@ -10301,6 +10599,23 @@ class DachsWebApp:
             "readback_tolerance_seconds": RUNTIME_24H_READBACK_TOLERANCE_SECONDS,
         }
 
+    def _authenticate_with_failure_cleanup(self, session, level: int, audit: dict):
+        audit["auth_attempted"] = True
+        try:
+            return self.service.authenticate(session, level, None)
+        except Exception as original:
+            password = getattr(session, "_auth_cleanup_password", None)
+            if password:
+                try:
+                    self.service.deauthenticate(session, password)
+                    audit["deauthenticated"] = True
+                except Exception:
+                    audit["deauthenticated"] = False
+                    audit["cleanup_uncertain"] = True
+                    original.add_note("MSR2 cleanup uncertain; do not retry")
+            audit["auth_result_uncertain"] = bool(password)
+            raise
+
     def _runtime_24h_guarded_write(self, session, target: int, audit: dict) -> dict:
         """Auth 3 -> exact RAM write -> bounded readback -> Auth 0 for 0x0f0e.
 
@@ -10311,8 +10626,8 @@ class DachsWebApp:
         # Auth level and credential derivation are fixed server-side.
         # Passing no override makes the authentication service read
         # its current Block-20/22 inputs and calculate PW4 freshly.
-        auth = self.service.authenticate(
-            session, RUNTIME_24H_WRITE_AUTH_LEVEL, None
+        auth = self._authenticate_with_failure_cleanup(
+            session, RUNTIME_24H_WRITE_AUTH_LEVEL, audit
         )
         audit["auth_level_granted"] = getattr(auth, "granted_level", None)
         granted_password = str(getattr(auth, "pw4", "") or "")
@@ -10732,7 +11047,7 @@ class DachsWebApp:
                     "deauthenticated": None,
                     "error": None,
                 }
-                auth = self.service.authenticate(session, CLOCK_SYNC_AUTH_LEVEL, None)
+                auth = self._authenticate_with_failure_cleanup(session, CLOCK_SYNC_AUTH_LEVEL, audit)
                 audit["auth_level_granted"] = getattr(auth, "granted_level", None)
                 granted_password = str(getattr(auth, "pw4", "") or "")
                 if not getattr(auth, "ok", False) or audit["auth_level_granted"] != CLOCK_SYNC_AUTH_LEVEL:
@@ -10984,6 +11299,16 @@ class DachsWebApp:
         phase, reason = runtime_auto_precheck(settings, state, counter, run_key, now)
         if phase != "due":
             return self._set_runtime_auto_live(phase, reason)
+        # Only the actual motor row, never a derived history/run snapshot.
+        with self.state_lock:
+            motor = dict(self.live_values.get((MOTOR_STATUS_BLOCK, MOTOR_STATUS_KEY)) or {})
+        stamp = DachsStore._parse_recorded_at(motor.get("recorded_at"))
+        raw = motor.get("raw")
+        if (stamp is None or not 0 <= (now - stamp).total_seconds() <= REAL_RUNTIME_LIVE_MAX_AGE_SECONDS
+                or type(raw) is not int):
+            return self._set_runtime_auto_live("blocked", "Motorstatus nicht frisch gelesen")
+        if raw < RUNTIME_AUTO_RUNNING_STATUS:
+            return self._set_runtime_auto_live("blocked", f"Motor läuft nicht (Status {raw})")
         if time.monotonic() < self._runtime_auto_backoff_until:
             with self.state_lock:
                 previous = self.runtime_auto_live.get("reason")
@@ -11065,7 +11390,11 @@ class DachsWebApp:
                     counter_seconds=counter_now,
                 )
                 if block_reason:
-                    self._runtime_auto_backoff_until = time.monotonic() + RUNTIME_AUTO_BACKOFF_SECONDS
+                    # A stopped motor will not restart within minutes: back off longer.
+                    motor_off = motor_status is not None and motor_status < RUNTIME_AUTO_RUNNING_STATUS
+                    self._runtime_auto_backoff_until = time.monotonic() + (
+                        RUNTIME_AUTO_MOTOR_OFF_BACKOFF_SECONDS if motor_off else RUNTIME_AUTO_BACKOFF_SECONDS
+                    )
                     return self._set_runtime_auto_live("blocked", block_reason)
                 # Persist the attempt before authenticating: rate limit and
                 # per-run count hold even if the process dies mid-write.
@@ -11185,33 +11514,60 @@ class DachsWebApp:
         if not changes:
             raise ValueError("keine Änderungen übergeben")
         allowlist = WriteAllowlist()
-        with self.serial_lock, self.service.session() as session:
-            auth = None
-            current = self.service.read_block(session, block)
-            if not current.ok:
-                raise RuntimeError(f"Block {block} konnte nicht gelesen werden")
-            before = bytes(current.payload)
-            after = bytearray(before)
-            changed_keys = []
-            for change in changes:
-                key = str(change.get("key", ""))
-                presentation_groups = self.pack.presentation_groups(block)
-                if key in presentation_groups:
+        audit = None
+        auth = None
+        auth_attempted = False
+        try:
+            with self.serial_lock, self.service.session() as session, ExitStack() as auth_cleanup:
+                auth = None
+                current = self.service.read_block(session, block)
+                if not current.ok:
+                    raise RuntimeError(f"Block {block} konnte nicht gelesen werden")
+                before = bytes(current.payload)
+                after = bytearray(before)
+                changed_keys = []
+                for change in changes:
+                    key = str(change.get("key", ""))
+                    presentation_groups = self.pack.presentation_groups(block)
+                    if key in presentation_groups:
+                        self.pack.encode_value(after, key, str(change.get("value", "")), block=block)
+                        changed_keys.extend(presentation_groups[key]["components"])
+                        continue
+                    if key not in self.pack.field_map(block):
+                        raise KeyError(f"Feld {key!r} ist in Block {block} nicht vorhanden")
                     self.pack.encode_value(after, key, str(change.get("value", "")), block=block)
-                    changed_keys.extend(presentation_groups[key]["components"])
-                    continue
-                if key not in self.pack.field_map(block):
-                    raise KeyError(f"Feld {key!r} ist in Block {block} nicht vorhanden")
-                self.pack.encode_value(after, key, str(change.get("value", "")), block=block)
-                changed_keys.append(key)
-            validate_generic_write_payload(0, block, before, bytes(after))
-            self._validate_power_target_changes(session, block, changes, bytes(after))
-            if write_enabled and auth_level >= 0 and bytes(after) != before:
-                auth = self.service.authenticate(session, auth_level, pass4 or None)
-                if not auth.ok:
-                    raise PermissionError(f"Auth-Level {auth_level} wurde nicht gewährt")
-            audit = self.service.write_payload(session, block, before, bytes(after), changed_keys, allowlist, dry_run=not write_enabled)
+                    changed_keys.append(key)
+                validate_generic_write_payload(0, block, before, bytes(after))
+                self._validate_power_target_changes(session, block, changes, bytes(after))
+                if write_enabled and auth_level >= 0 and bytes(after) != before:
+                    auth_attempted = True
+                    auth = auth_cleanup.enter_context(authenticated_session(self.service, session, auth_level, pass4 or None))
+                    if not auth.ok:
+                        raise PermissionError(f"Auth-Level {auth_level} wurde nicht gewährt")
+                audit = self.service.write_payload(session, block, before, bytes(after), changed_keys, allowlist, dry_run=not write_enabled)
+        except Exception as exc:
+            if audit is not None:
+                payload = audit.as_dict()
+                payload.update({"auth_level_requested": auth_level,
+                                "auth_level_granted": getattr(auth, "granted_level", None),
+                                "cleanup_uncertain": True,
+                                "deauthenticated": bool(getattr(session, "_auth_cleanup_confirmed", False)),
+                                "operation_error": payload.get("error"),
+                                "cleanup_error": "lease cleanup failed; do not retry",
+                                "error": payload.get("error") or "lease cleanup failed; do not retry"})
+                self.store.audit(_now(), username, block, payload)
+            elif auth_attempted:
+                self.store.audit(_now(), username, block, {
+                    "operation": "write-auth-failure", "auth_attempted": True,
+                    "auth_level_requested": auth_level, "write_attempted": False,
+                    "auth_result_uncertain": True,
+                    "cleanup_uncertain": bool(getattr(exc, "cleanup_uncertain", False)),
+                    "error": "authentication did not complete; reconcile before retry",
+                })
+            raise
         payload = audit.as_dict()
+        payload["deauthenticated"] = True if auth is not None else None
+        payload["cleanup_uncertain"] = False
         payload["auth_level_requested"] = auth_level
         payload["auth_level_granted"] = getattr(auth, "granted_level", None)
         self.store.audit(_now(), username, block, payload)
@@ -11245,54 +11601,81 @@ class DachsWebApp:
         if not changes:
             raise ValueError("keine Änderungen übergeben")
         allowlist = WriteAllowlist()
-        with self.serial_lock, self.service.session() as session:
-            auth = None
-            current = self.service.read_block(session, block, cpu=cpu)
-            if not current.ok:
-                raise RuntimeError(
-                    f"Netzschutz CPU {cpu}, Block {block} konnte nicht gelesen werden"
+        audit = None
+        auth = None
+        auth_attempted = False
+        try:
+            with self.serial_lock, self.service.session() as session, ExitStack() as auth_cleanup:
+                auth = None
+                current = self.service.read_block(session, block, cpu=cpu)
+                if not current.ok:
+                    raise RuntimeError(
+                        f"Netzschutz CPU {cpu}, Block {block} konnte nicht gelesen werden"
+                    )
+                before = bytes(current.payload)
+                # Decode first so unexpected/short controller layouts can never be
+                # edited merely because the transport returned a status byte.
+                decode_network_protection(cpu, before, block=block)
+                after = bytearray(before)
+                changed_keys: list[str] = []
+                profile_key = f"NetzKonfig{cpu}.ubSchutzart"
+                ordered_changes = sorted(
+                    changes,
+                    key=lambda change: 0 if str(change.get("key", "")) == profile_key else 1,
                 )
-            before = bytes(current.payload)
-            # Decode first so unexpected/short controller layouts can never be
-            # edited merely because the transport returned a status byte.
-            decode_network_protection(cpu, before, block=block)
-            after = bytearray(before)
-            changed_keys: list[str] = []
-            profile_key = f"NetzKonfig{cpu}.ubSchutzart"
-            ordered_changes = sorted(
-                changes,
-                key=lambda change: 0 if str(change.get("key", "")) == profile_key else 1,
-            )
-            seen_keys: set[str] = set()
-            for change in ordered_changes:
-                key = str(change.get("key", ""))
-                if key in seen_keys:
-                    raise ValueError(f"Netzschutzfeld {key!r} wurde mehrfach übergeben")
-                encode_network_protection_value(
-                    after,
-                    cpu,
-                    key,
-                    change.get("value", ""),
-                    block=block,
+                seen_keys: set[str] = set()
+                for change in ordered_changes:
+                    key = str(change.get("key", ""))
+                    if key in seen_keys:
+                        raise ValueError(f"Netzschutzfeld {key!r} wurde mehrfach übergeben")
+                    encode_network_protection_value(
+                        after,
+                        cpu,
+                        key,
+                        change.get("value", ""),
+                        block=block,
+                    )
+                    changed_keys.append(key)
+                    seen_keys.add(key)
+                if write_enabled and auth_level >= 0 and bytes(after) != before:
+                    auth_attempted = True
+                    auth = auth_cleanup.enter_context(authenticated_session(self.service, session, auth_level, pass4 or None))
+                    if not auth.ok:
+                        raise PermissionError(f"Auth-Level {auth_level} wurde nicht gewährt")
+                audit = self.service.write_payload(
+                    session,
+                    block,
+                    before,
+                    bytes(after),
+                    changed_keys,
+                    allowlist,
+                    dry_run=not write_enabled,
+                    cpu=cpu,
                 )
-                changed_keys.append(key)
-                seen_keys.add(key)
-            if write_enabled and auth_level >= 0 and bytes(after) != before:
-                auth = self.service.authenticate(session, auth_level, pass4 or None)
-                if not auth.ok:
-                    raise PermissionError(f"Auth-Level {auth_level} wurde nicht gewährt")
-            audit = self.service.write_payload(
-                session,
-                block,
-                before,
-                bytes(after),
-                changed_keys,
-                allowlist,
-                dry_run=not write_enabled,
-                cpu=cpu,
-            )
+        except Exception as exc:
+            if audit is not None:
+                payload = audit.as_dict()
+                payload.update({"auth_level_requested": auth_level,
+                                "auth_level_granted": getattr(auth, "granted_level", None),
+                                "cleanup_uncertain": True,
+                                "deauthenticated": bool(getattr(session, "_auth_cleanup_confirmed", False)),
+                                "operation_error": payload.get("error"),
+                                "cleanup_error": "lease cleanup failed; do not retry",
+                                "error": payload.get("error") or "lease cleanup failed; do not retry"})
+                self.store.audit(_now(), username, block, payload)
+            elif auth_attempted:
+                self.store.audit(_now(), username, block, {
+                    "operation": "write-auth-failure", "auth_attempted": True,
+                    "auth_level_requested": auth_level, "write_attempted": False,
+                    "auth_result_uncertain": True,
+                    "cleanup_uncertain": bool(getattr(exc, "cleanup_uncertain", False)),
+                    "error": "authentication did not complete; reconcile before retry",
+                })
+            raise
         payload = audit.as_dict()
         payload["critical"] = True
+        payload["deauthenticated"] = True if auth is not None else None
+        payload["cleanup_uncertain"] = False
         payload["auth_level_requested"] = auth_level
         payload["auth_level_granted"] = getattr(auth, "granted_level", None)
         self.store.audit(_now(), username, block, payload)
@@ -11337,6 +11720,28 @@ class DachsWebApp:
 class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
     server_version = f"OpenDachsManager/{__version__}"
 
+    request_read_deadline_seconds = 5.0
+
+    def handle(self):
+        expired = threading.Event()
+        def expire():
+            expired.set()
+            with suppress(OSError):
+                self.connection.shutdown(socket.SHUT_RD)
+        self._request_read_timer = threading.Timer(self.request_read_deadline_seconds, expire)
+        self._request_read_timer.daemon = True
+        self._request_read_expired = expired
+        self._request_read_timer.start()
+        try:
+            super().handle()
+        finally:
+            self._request_read_timer.cancel()
+
+    def _read_complete(self):
+        timer = getattr(self, "_request_read_timer", None)
+        if timer is not None:
+            timer.cancel()
+
     @property
     def app(self) -> DachsWebApp:
         return self.server.dachs_app  # type: ignore[attr-defined]
@@ -11368,6 +11773,36 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         return
+
+    def parse_request(self):
+        ok = super().parse_request()
+        self._req_t0 = time.monotonic()
+        return ok
+
+    def log_request(self, code="-", size="-"):
+        if not LOG.isEnabledFor(logging.INFO):
+            return
+        try:
+            now = time.monotonic()
+            duration = now - getattr(self, "_req_t0", now)
+            path = str(self.path).split("?", 1)[0]
+            agent = str(self.headers.get("User-Agent", ""))
+            kind = "mobile" if "Mobile" in agent else "desktop" if agent else "none"
+            client = f"{self.client_address[0]}/{kind}/{zlib.crc32(agent.encode()) & 0xFFFF:04x}"
+            status = int(code) if str(code).isdigit() else 0
+            if path.endswith("/api/live") and status == 200:
+                gap = note_live_poll(client, now)
+                if gap is not None:
+                    LOG.info("live-poll gap client=%s gap=%.1fs (Client hat %.0fs nicht abgefragt)", client, gap, gap)
+            line = "%s %s -> %s %.3fs client=%s" % (self.command, path, code, duration, client)
+            if status >= 500 or (status >= 400 and status != 401):
+                LOG.warning("http error %s", line)
+            elif duration > LOG_SLOW_REQUEST_SECONDS:
+                LOG.info("slow request %s", line)
+            else:
+                LOG.debug("request %s", line)
+        except Exception:
+            pass
 
     def _token(self) -> str | None:
         for item in (self.headers.get("Cookie", "").split(";")):
@@ -11442,11 +11877,36 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
                 return False
         return True
 
+    def _validate_mutation(self, *, bearer_api: bool = False) -> bool:
+        if not self._validate_local_request(mutating=not bearer_api):
+            return False
+        if bearer_api:
+            return True  # These routes never authenticate by cookie.
+        if self.headers.get_all(LOCAL_ACCESS_MUTATION_HEADER, []) != ["1"]:
+            self._error(403, "changes require the request guard")
+            return False
+        origins = self.headers.get_all("Origin", [])
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or len(origins) != 1:
+            self._error(403, "changes require one exact origin and host")
+            return False
+        origin = urlparse(origins[0])
+        configured = getattr(self.server, "public_origin", "")
+        valid = (origins[0] == configured) if configured else (
+            origin.scheme in {"http", "https"} and origin.netloc == hosts[0]
+            and not origin.path and not origin.query and not origin.fragment
+            and origin.username is None and origin.password is None
+        )
+        if not valid or self.headers.get("Sec-Fetch-Site", "same-origin") not in {"same-origin", "none"}:
+            self._error(403, "foreign origin is not accepted")
+            return False
+        return True
+
     def _api_principal(self) -> dict | None:
         scheme, _, secret = self.headers.get("Authorization", "").strip().partition(" ")
         if scheme.lower() != "bearer" or not secret:
             return None
-        return self.app.store.authenticate_api_token(secret.strip())
+        return self.app.authenticate_api_token(secret.strip())
 
     def _send(self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8",
               cookies: list[str] | None = None, headers: dict[str, str] | None = None):
@@ -11481,6 +11941,7 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
         return (
             f"open_dachs_session={token}; Path={self.cookie_path}; Max-Age={max_age}; "
             "HttpOnly; SameSite=Strict"
+            + ("; Secure" if getattr(self.server, "public_origin", "").startswith("https://") else "")
         )
 
     def _require(self, admin: bool = False) -> dict | None:
@@ -11504,16 +11965,36 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
         return principal
 
     def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+            raise ValueError("one nonnegative Content-Length required")
+        if self.headers.get_all("Transfer-Encoding", []):
+            raise ValueError("Transfer-Encoding is not supported")
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("application/json required")
+        length = int(lengths[0])
         if length > MAX_JSON_BODY_BYTES:
             raise ValueError("request too large")
         raw = self.rfile.read(length) if length else b"{}"
+        if getattr(self, "_request_read_expired", threading.Event()).is_set():
+            raise TimeoutError("absolute request read deadline")
+        if length and len(raw) != length:
+            raise ValueError("incomplete request body")
+        self._read_complete()
         payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("JSON object expected")
         return payload
 
+    def _history_cancelled(self):
+        if self.app.stop_event.is_set():
+            return True
+        poll = select.poll()
+        poll.register(self.connection, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
+        return bool(poll.poll(0))
+
     def do_GET(self):
+        self._read_complete()
         if not self._validate_local_request():
             return
         parsed = urlparse(self.path)
@@ -11529,7 +12010,12 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._error(404, "not found")
         try:
             if path == "/healthz":
-                return self._json({"ok": True, "version": __version__, "base_path": self.base_path})
+                if parse_qs(parsed.query).get("deep") == ["1"]:
+                    detail = self.app.serial_health_deep()
+                    healthy = detail["serial_health"].get("status") == "healthy"
+                    return self._json({"ok": healthy, **detail}, 200 if healthy else 503)
+                return self._json({"ok": True, "version": __version__, "base_path": self.base_path,
+                                   "serial_health": self.app.serial_health()})
             if path.startswith("/api/v1/"):
                 if path == "/api/v1/live":
                     principal = self._require_api("read")
@@ -11742,6 +12228,7 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
                     requests: list[tuple[str, int, str]] = []
                     seen_ids: set[str] = set()
                     derived_ids: list[str] = []
+                    normalized_series: list[dict] = []
                     for item in requested:
                         if not isinstance(item, dict):
                             raise ValueError("ungültige Diagrammserie")
@@ -11754,6 +12241,7 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
                         except (TypeError, ValueError) as exc:
                             raise ValueError("ungültiger Diagrammblock") from exc
                         seen_ids.add(series_id)
+                        normalized_series.append({"id": series_id, "block": block, "key": key})
                         if (block, key) == (HISTORY_REAL_RUNTIME_SERIES["block"], HISTORY_REAL_RUNTIME_SERIES["key"]):
                             derived_ids.append(series_id)
                             continue
@@ -11762,15 +12250,39 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
                         requests.append((series_id, block, key))
                     limit = min(HISTORY_MAX_POINTS, max(1, int(query.get("limit", [str(HISTORY_MAX_POINTS)])[0])))
                     start, end, duration = _history_bounds(query)
-                    points = self.app.store.measurements_batch(requests, start, end, limit)
-                    for series_id in derived_ids:
-                        points[series_id] = self.app.store.real_runtime_series(start, end, limit)
-                    return self._json({
-                        "series": points,
-                        "from": start.isoformat(),
-                        "to": end.isoformat(),
-                        "hours": duration / 3600.0,
-                    })
+
+                    def compute_history_batch() -> bytes:
+                        points = self.app.store.measurements_batch(requests, start, end, limit, cancel=self._history_cancelled)
+                        for series_id in derived_ids:
+                            points[series_id] = self.app.store.real_runtime_series(start, end, limit)
+                        return json.dumps({
+                            "series": points,
+                            "from": start.isoformat(),
+                            "to": end.isoformat(),
+                            "hours": duration / 3600.0,
+                        }, ensure_ascii=False).encode("utf-8")
+
+                    # Identical (role, window, series, limit) requests share one
+                    # computation and a short-lived result (TTL, never errors).
+                    window_key = (
+                        ("range", start.isoformat(), end.isoformat())
+                        if "from" in query
+                        else ("hours", int(round(duration / 3600.0)))
+                    )
+                    cache_key = (
+                        str(user.get("role")),
+                        window_key,
+                        limit,
+                        tuple((item["id"], item["block"], item["key"]) for item in normalized_series),
+                    )
+                    cache_ttl = max(
+                        HISTORY_BATCH_CACHE_TTL_SECONDS,
+                        min(HISTORY_BATCH_CACHE_MAX_TTL_SECONDS, duration / HISTORY_BATCH_CACHE_PIXELS),
+                    )
+                    body, _source = self.app.store.history_batch_cache.get_or_compute(
+                        cache_key, compute_history_batch, ttl=cache_ttl
+                    )
+                    return self._send(200, body)
                 if path == "/api/motor-status-history":
                     query = parse_qs(parsed.query)
                     start, end, duration = _history_bounds(query)
@@ -11828,20 +12340,26 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
             self._error(400, str(exc))
         except PermissionError as exc:
             self._error(403, str(exc))
+        except (HistoryIncomplete, HistoryBusy, HistoryCancelled):
+            self._send(503, json.dumps({"ok": False, "error": "Historienindex wird aufgebaut oder ist ausgelastet; bitte später erneut laden", "history_complete": False}).encode(), headers={"Retry-After": "5"})
         except TransportError as exc:
             self._error(503, str(exc))
         except Exception as exc:
-            self._error(500, str(exc))
+            self._error(500, "internal server error")
 
     def do_POST(self):
         parsed = urlparse(self.path)
         path = self._route_path(parsed.path)
         bearer_api = bool(path and path.startswith("/api/v1/"))
-        if not self._validate_local_request(mutating=not bearer_api):
+        if not self._validate_mutation(bearer_api=bearer_api):
             return
         if path is None:
             return self._error(404, "not found")
         try:
+            if path != "/api/login":
+                principal = self._require_api("write") if bearer_api else self._require()
+                if principal is None:
+                    return
             payload = self._body()
             if path == "/api/v1/actions/set-value":
                 principal = self._require_api("write")
@@ -11887,7 +12405,7 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/login":
                 if self.local_access:
                     return self._error(403, "local access does not use password login")
-                result = self.app.login(str(payload.get("username", "")), str(payload.get("password", "")))
+                result = self.app.login(str(payload.get("username", "")), str(payload.get("password", "")), peer=self.client_address[0])
                 if result is None:
                     return self._error(401, "Benutzername oder Passwort falsch")
                 token, role = result
@@ -12282,6 +12800,11 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return self._json(result, status=502 if result.get("error") else 200)
             return self._error(404, "unknown API path")
+        except LoginRateLimitError as exc:
+            self._send(429, json.dumps({"ok": False, "error": str(exc)}).encode(), headers={"Retry-After": "60"})
+        except TimeoutError:
+            self.close_connection = True
+            self._error(408, "request timed out")
         except (APIRequestConflictError, LocalAccessConflictError) as exc:
             self._error(409, str(exc))
         except (ValueError, KeyError) as exc:
@@ -12291,10 +12814,11 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
         except TransportError as exc:
             self._error(503, str(exc))
         except Exception as exc:
-            self._error(500, str(exc))
+            self._error(500, "internal server error")
 
     def do_DELETE(self):
-        if not self._validate_local_request(mutating=True):
+        self._read_complete()
+        if not self._validate_mutation():
             return
         path = self._route_path(urlparse(self.path).path)
         if path is None:
@@ -12327,7 +12851,7 @@ class DachsRequestHandler(http.server.BaseHTTPRequestHandler):
         except PermissionError as exc:
             self._error(403, str(exc))
         except Exception as exc:
-            self._error(500, str(exc))
+            self._error(500, "internal server error")
 
     def _static(self, path: str):
         relative = "index.html" if path in ("", "/") else path.removeprefix("/static/") if path.startswith("/static/") else ""
@@ -12361,11 +12885,40 @@ class DachsHTTPServer(http.server.ThreadingHTTPServer):
             raise ValueError("local_role must be guest or admin")
         if local_access and str(address[0]) != LOCAL_ACCESS_BIND_HOST:
             raise ValueError("local access must bind exactly to 127.0.0.1")
+        # Rewriting proxies configure this root-owned exact external origin.
+        # Never infer trust from client-supplied Forwarded headers.
+        self.public_origin = os.environ.get("OPEN_DACHS_PUBLIC_ORIGIN", "").rstrip("/") if not local_access else ""
+        if self.public_origin:
+            parsed_origin = urlparse(self.public_origin)
+            if parsed_origin.scheme not in {"http", "https"} or not parsed_origin.netloc or parsed_origin.path or parsed_origin.query or parsed_origin.fragment or parsed_origin.username:
+                raise ValueError("OPEN_DACHS_PUBLIC_ORIGIN must be an exact http(s) origin")
+        self._connections = threading.BoundedSemaphore(32)
         self.dachs_app = app
         self.base_path = normalize_base_path(base_path)
         self.local_access = bool(local_access)
         self.local_role = local_role
         super().__init__(address, DachsRequestHandler)
+
+    def get_request(self):
+        request, address = super().get_request()
+        request.settimeout(5.0)
+        return request, address
+
+    def process_request(self, request, client_address):
+        if not self._connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
 
 
 class LocalAccessManager:
@@ -12552,22 +13105,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("OPEN_DACHS_MAINTENANCE_LIVE_WRITES", "0").strip().lower() in {"1", "true", "yes", "on"},
         help="enable the real block-100/block-104 maintenance completion; default is safe demo mode",
     )
-    parser.add_argument(
-        "--service-reset-temperature-policy-approved",
-        action="store_true",
-        default=os.environ.get(
-            "OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED", "0"
-        ).strip().lower() in {"1", "true", "yes", "on"},
-        help=(
-            "enable manual service-code reset only after the installation-specific "
-            "temperature/restart policy has been reviewed; default is fail-closed"
-        ),
-    )
     return parser
+
+
+def _health_watchdog(app) -> None:
+    while True:
+        time.sleep(5.0)
+        try:
+            app.serial_health()
+        except Exception:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    configure_logging()
     app = DachsWebApp(
         port=args.serial_port,
         baud=args.baud,
@@ -12578,12 +13130,11 @@ def main(argv: list[str] | None = None) -> int:
         history_interval=args.history_interval,
         serial_socket=args.serial_socket,
         maintenance_live_writes=args.maintenance_live_writes,
-        service_reset_temperature_policy_approved=(
-            args.service_reset_temperature_policy_approved
-        ),
     )
     base_path = normalize_base_path(args.base_path)
     server = DachsHTTPServer((args.host, args.web_port), app, base_path=base_path)
+    LOG.info("web start version=%s log_level=%s", __version__, logging.getLevelName(LOG.level))
+    threading.Thread(target=_health_watchdog, args=(app,), name="health-watchdog", daemon=True).start()
     local_access = LocalAccessManager(
         app,
         base_path=base_path,

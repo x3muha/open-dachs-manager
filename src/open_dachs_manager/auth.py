@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import contextmanager
 
 from .mapping import PackRepository
-from .transport import SerialSession
+from .transport import SerialSession, TransportError
 
 
 AUTH_INPUT_BLOCK_LENGTHS = {20: 70, 22: 70}
@@ -163,12 +164,69 @@ def authenticate(
     serial_number = inputs.serial_number
     operating_hours = inputs.operating_hours
     pw4 = str(pass4_override or calculate_pw4(serial_number, operating_hours)).strip()
-    if len(pw4) != 4 or not pw4.isdigit():
+    if len(pw4) != 4 or not pw4.isascii() or not pw4.isdigit():
         raise ValueError("PW4 must contain exactly four digits")
     auth_payload = bytes([0x7E]) + pw4.encode("ascii") + bytes([level])
     packet = session.next_packet() if hasattr(session, "next_packet") else 1
+    # Retain only in memory, before transmission (including uncertain failure).
+    session._auth_cleanup_password = pw4
     response = session.request(auth_payload, packet=packet, timeout=timeout)
     granted = None
-    if response.data and len(response.data.payload) >= 2 and response.data.payload[0] == 0xFE:
-        granted = int(response.data.payload[1])
-    return AuthResult(serial_number, operating_hours, level, granted, pw4, response.data.raw.hex(" ").upper() if response.data else None)
+    if (response.ack is not None and response.ack.positive is True
+            and response.data is not None
+            and response.data.payload in (bytes([0xFE, level]), bytes([0xFE, level]) + pw4.encode("ascii"))):
+        granted = level
+    return AuthResult(serial_number, operating_hours, level, granted, pw4, response.data.payload[:2].hex(" ").upper() if response.data else None)
+
+
+def validate_deauthentication(response, password: str) -> None:
+    """Validate exact PW4 cleanup contract without logging credential bytes."""
+    if response.ack is None or response.ack.positive is not True:
+        raise TransportError("MSR2 deauthentication did not receive a positive ACK")
+    payload = bytes(response.data.payload) if response.data is not None else b""
+    if payload not in (b"\xfe\x00", b"\xfe\x00" + password.encode("ascii")):
+        raise TransportError("MSR2 deauthentication returned an unexpected redacted response")
+
+
+def deauthenticate(session, pass4: str, timeout: float = 0.9) -> None:
+    password = str(pass4 or "").strip()
+    if len(password) != 4 or not password.isascii() or not password.isdigit():
+        raise ValueError("PW4 must contain exactly four ASCII digits")
+    response = session.request(b"\x7e" + password.encode("ascii") + b"\x00",
+                               packet=session.next_packet(), timeout=timeout)
+    validate_deauthentication(response, password)
+    session._auth_cleanup_password = None
+
+
+@contextmanager
+def authenticated_session(service, session, level: int, pass4: str | None = None):
+    """Keep cleanup inside the same lease; never mask an operation failure.
+
+    Cleanup failure after success raises (outcome uncertain, never retry the
+    write); after an existing failure it is attached as a note/flag.
+    """
+    result = None
+    original = None
+    try:
+        if hasattr(session, "__dict__"):
+            session._auth_cleanup_confirmed = False
+        result = service.authenticate(session, level, pass4)
+        if not result.ok:
+            raise PermissionError("requested auth level was not granted")
+        yield result
+    except BaseException as exc:
+        original = exc
+        raise
+    finally:
+        password = getattr(result, "pw4", None) or getattr(session, "_auth_cleanup_password", None)
+        if password:
+            try:
+                service.deauthenticate(session, password)
+                if hasattr(session, "__dict__"):
+                    session._auth_cleanup_confirmed = True
+            except Exception as cleanup_error:
+                if original is not None:
+                    original.add_note("MSR2 deauthentication failed; cleanup uncertain")
+                    original.cleanup_uncertain = True
+                else:
+                    raise TransportError("MSR2 deauthentication failed; write outcome/cleanup uncertain; do not retry") from cleanup_error

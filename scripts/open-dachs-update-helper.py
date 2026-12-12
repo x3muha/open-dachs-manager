@@ -18,6 +18,9 @@ import pwd
 import re
 import shutil
 import sqlite3
+import socket
+import tempfile
+import ipaddress
 import stat
 import subprocess
 import sys
@@ -59,7 +62,7 @@ COMMIT = re.compile(r"^[a-f0-9]{40}$")
 REQUEST_ID = re.compile(r"^[a-f0-9]{32}$")
 DEPENDENCIES = hashlib.sha256(b"pyserial>=3.5\nreportlab>=4.2\n").hexdigest()
 DB_SCHEMA = 1
-HELPER_VERSION = (1, 0, 0)
+HELPER_VERSION = (1, 1, 0)
 AUTO_MIN_AGE = dt.timedelta(hours=48)
 MAX_WHEEL = 128 * 1024 * 1024
 RESERVE_BYTES = 1024 * 1024 * 1024
@@ -477,23 +480,49 @@ def disk_gates(manifest, previous):
     return {"release_required": release_need, "backup_required": backup_need}
 
 
+def cleanup_crash_backup_temps():
+    """Called only while the exclusive updater lock is held; never follow links."""
+    ensure_root_dir(BACKUPS)
+    for path in BACKUPS.iterdir():
+        if not re.fullmatch(r"[.][a-f0-9]{32}-[a-z0-9_]+[.]db", path.name):
+            continue
+        fd = safe_regular(path, root_owned=True)
+        os.close(fd)
+        path.unlink()
+    fsync_dir(BACKUPS)
+
+
 def sqlite_backup(request_id):
+    # Rebuild on retry: existence (even quick_check=ok) proves no completeness.
+    # Publish only after catalog validation, full quick_check and file fsync.
     ensure_root_dir(BACKUPS)
     target = BACKUPS / f"{request_id}.db"
-    if target.exists():
+    if os.path.lexists(target):
         fd = safe_regular(target, root_owned=True); os.close(fd)
-    else:
-        reserve = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        os.close(reserve)
-        source = sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True, timeout=30)
-        destination = sqlite3.connect(target)
-        try: source.backup(destination); destination.commit()
-        finally: source.close(); destination.close()
-        os.chown(target, 0, 0); os.chmod(target, 0o600); fsync_dir(BACKUPS)
-    check = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+    fd, name = tempfile.mkstemp(prefix=f".{request_id}-", suffix=".db", dir=BACKUPS)
+    temporary = Path(name)
     try:
-        if check.execute("PRAGMA quick_check").fetchone()[0] != "ok": raise Failure("backup-quick-check")
-    finally: check.close()
+        source = sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=30)
+        try:
+            if not source.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+                raise Failure("backup-source-empty")
+            destination = sqlite3.connect(temporary)
+            try:
+                source.backup(destination); destination.commit()
+                if destination.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise Failure("backup-quick-check")
+                if not destination.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+                    raise Failure("backup-empty")
+            finally:
+                destination.close()
+        finally:
+            source.close()
+        os.fsync(fd)
+        os.replace(temporary, target)
+        fsync_dir(BACKUPS)
+    finally:
+        os.close(fd)
+        temporary.unlink(missing_ok=True)
     return target
 
 
@@ -566,10 +595,28 @@ def configured_runtime():
         if sep and key == "OPEN_DACHS_BASE_PATH" and re.fullmatch(r"(?:/[A-Za-z0-9._~/-]+)?", value):
             base = value.rstrip("/")
         if sep and key == "OPEN_DACHS_SERIAL_PORT":
-            if not re.fullmatch(r"/dev/(?:ttyUSB[0-9]+|serial/by-id/[A-Za-z0-9._:+-]+)", value):
+            if not re.fullmatch(r"/dev/(?:tty(?:USB|ACM|S)[0-9]+|serial/by-id/[A-Za-z0-9._:+-]+)", value):
                 raise Failure("serial-config-invalid")
             serial_port = value
     return port, base, serial_port
+
+
+def configured_health_host():
+    host = "0.0.0.0"
+    if CONFIG.exists():
+        for line in CONFIG.read_text("utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key == "OPEN_DACHS_WEB_HOST":
+                host = value
+    if host == "localhost":
+        return "127.0.0.1"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise Failure("web-host-config-invalid") from exc
+    if address.is_unspecified:
+        address = ipaddress.ip_address("::1" if address.version == 6 else "127.0.0.1")
+    return f"[{address}]" if address.version == 6 else str(address)
 
 
 def verify_serial_owner(serial_port):
@@ -580,7 +627,7 @@ def verify_serial_owner(serial_port):
         device_info = os.stat(real_port, follow_symlinks=False)
     except OSError as exc:
         raise Failure("serial-device-missing") from exc
-    if not re.fullmatch(r"/dev/ttyUSB[0-9]+", real_port) or not stat.S_ISCHR(device_info.st_mode):
+    if not re.fullmatch(r"/dev/tty(?:USB|ACM|S)[0-9]+", real_port) or not stat.S_ISCHR(device_info.st_mode):
         raise Failure("serial-device-invalid")
     main_pid = subprocess.run(
         ["/usr/bin/systemctl", "show", "--property=MainPID", "--value", SERVICES[0]],
@@ -598,18 +645,20 @@ def verify_serial_owner(serial_port):
         raise Failure("serial-owner-mismatch")
 
 
-def health(version, timeout=60):
+def health(version, timeout=60, *, require_serial=True):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             for unit in SERVICES:
                 run_checked(["/usr/bin/systemctl", "is-active", "--quiet", unit], timeout=5, error_class="unit-inactive")
-            info = os.stat(SERIAL_SOCKET, follow_symlinks=False)
-            if not stat.S_ISSOCK(info.st_mode): raise Failure("serial-socket-missing")
+            if require_serial:
+                info = os.stat(SERIAL_SOCKET, follow_symlinks=False)
+                if not stat.S_ISSOCK(info.st_mode): raise Failure("serial-socket-missing")
             port, base, serial_port = configured_runtime()
-            verify_serial_owner(serial_port)
+            if require_serial:
+                verify_serial_owner(serial_port)
             result = subprocess.run(["/usr/bin/curl", "--silent", "--show-error", "--fail", "--max-time", "2",
-                                     "--max-redirs", "0", "--proto", "=http", f"http://127.0.0.1:{port}{base}/healthz"],
+                                     "--noproxy", "*", "--max-redirs", "0", "--proto", "=http", f"http://{configured_health_host()}:{port}{base}/healthz"],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
             if result.returncode: raise Failure("web-health-unavailable")
             value = json.loads(result.stdout.decode("utf-8"))
@@ -668,8 +717,52 @@ def transition(evidence, evidence_path, phase, **changes):
     write_json(STATE, evidence); write_json(evidence_path, evidence); publish(evidence)
 
 
+def worker_control(method, timeout=120):
+    """Root helper speaks only the bounded control RPC, never imports releases."""
+    request = {"version": 1, "id": 1, "method": method, "params": {},
+               "deadline": time.monotonic() + timeout}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect(str(SERIAL_SOCKET))
+            client.sendall(canonical(request) + bytes([10]))
+            with client.makefile("rb") as stream:
+                raw = stream.readline(65537)
+            if not raw.endswith(bytes([10])) or len(raw) > 65536:
+                raise Failure("worker-control-response")
+            response = json.loads(raw)
+        if not isinstance(response, dict):
+            raise Failure("worker-control-response")
+        result = response.get("result")
+        if response.get("id") != 1 or response.get("ok") is not True or not isinstance(result, dict):
+            raise Failure("worker-control-rejected")
+        if method == "quiesce" and (result.get("quiesced") is not True or result.get("cleanup_uncertain") is not False or result.get("transport_uncertain") is not False):
+            raise Failure("worker-quiesce-unconfirmed")
+        if method == "resume" and (result.get("quiesced") is not False or result.get("cleanup_uncertain") is not False or result.get("transport_uncertain") is not False):
+            raise Failure("worker-resume-unconfirmed")
+        return result
+    except (OSError, ValueError, TypeError) as exc:
+        raise Failure("worker-control-unavailable") from exc
+
+
 def stop_services():
+    # Complete active Read/Auth/Write/Readback/Auth0 lease before any SIGTERM.
+    worker_control("quiesce")
     run_checked(["/usr/bin/systemctl", "stop", SERVICES[1], SERVICES[0]], timeout=60, error_class="service-stop-failed")
+
+
+def stop_for_rollback():
+    # A failed candidate may never have opened a socket. Only a definitive
+    # inactive/failed systemd state proves no worker lease needs draining.
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--property=ActiveState", "--value", SERVICES[0]],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=5, text=True,
+    )
+    if result.returncode == 0 and result.stdout.strip() in {"inactive", "failed"}:
+        run_checked(["/usr/bin/systemctl", "stop", SERVICES[1], SERVICES[0]], timeout=60, error_class="service-stop-failed")
+    else:
+        stop_services()
 
 
 def start_services(restart=False):
@@ -680,7 +773,9 @@ def start_services(restart=False):
 
 def rollback(evidence, evidence_path, previous, original):
     try:
-        switch_link(previous); start_services(restart=True); health(installed_version(previous))
+        # Candidate may already serve writes; drain before rollback as well.
+        stop_for_rollback()
+        switch_link(previous); start_services(); health(installed_version(previous), require_serial=False)
     except Exception as rollback_exc:
         error_class = rollback_exc.error_class if isinstance(rollback_exc, Failure) else "rollback-unknown"
         transition(evidence, evidence_path, "recovery-required", status="recovery-required",
@@ -709,11 +804,28 @@ def prune(previous, current):
             item = load_json_regular(path, root_owned=True)
             if index == 0 or item.get("status") in {"recovery-required", "rollback-failed"}:
                 protected_ids.add(str(item.get("request_id") or ""))
-    db_backups = []
-    for path in BACKUPS.glob("*.db"):
-        fd = safe_regular(path, root_owned=True); info = os.fstat(fd); os.close(fd); db_backups.append((info.st_mtime, path))
-    removable = [item for item in sorted(db_backups, reverse=True) if item[1].stem not in protected_ids]
-    for _, old in removable[4:]: old.unlink()
+    # Retain database and secret snapshots together, including orphaned members.
+    groups = {}
+    for path in BACKUPS.iterdir():
+        match = re.fullmatch(r"([a-f0-9]{32})(?:[.]db|-files)", path.name)
+        if match:
+            groups.setdefault(match[1], []).append(path)
+    removable = sorted(
+        ((max(os.lstat(p).st_mtime for p in paths), request_id, paths)
+         for request_id, paths in groups.items() if request_id not in protected_ids),
+        reverse=True,
+    )
+    for _, request_id, paths in removable[4:]:
+        for path in paths:
+            if path.name.endswith("-files"):
+                validate_existing_snapshot_tree(path)
+            else:
+                fd = safe_regular(path, root_owned=True); os.close(fd)
+        for path in paths:
+            if path.name.endswith("-files"):
+                shutil.rmtree(path)
+            else:
+                path.unlink()
     fsync_dir(BACKUPS)
 
 
@@ -734,7 +846,7 @@ def recover_if_needed(prior, evidence, evidence_path, previous, candidate, manif
         return True
     if current == previous and prior.get("phase") in {"stopping", "stopped", "switching"}:
         try:
-            start_services(); health(installed_version(previous))
+            start_services(); worker_control("resume"); health(installed_version(previous), require_serial=False)
         except Failure as exc:
             transition(evidence, evidence_path, "recovery-required", status="recovery-required",
                        error_class="resume-previous-failed", rollback_error_class=exc.error_class,
@@ -758,6 +870,7 @@ def main():
     if not stat.S_ISREG(lockinfo.st_mode) or lockinfo.st_uid != 0 or lockinfo.st_mode & 0o077:
         raise Failure("unsafe-lock")
     fcntl.flock(lockfd, fcntl.LOCK_EX)
+    cleanup_crash_backup_temps()
     verify_parent_chain(STAGING, service_leaf=True)
     request = load_request(); request_id = request["request_id"]
     evidence_path = EVIDENCE / f"{request_id}.json"
@@ -875,7 +988,7 @@ def main():
             rollback(evidence, evidence_path, previous, exc)
         elif stop_attempted:
             try:
-                start_services(); health(current_version)
+                start_services(); worker_control("resume"); health(current_version, require_serial=False)
                 transition(evidence, evidence_path, "complete", status="failed", error_class=exc.error_class,
                            finished_at=dt.datetime.now(dt.timezone.utc).isoformat())
             except Failure as recovery:

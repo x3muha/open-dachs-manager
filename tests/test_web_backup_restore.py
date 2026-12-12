@@ -1171,7 +1171,7 @@ class BackupRestoreHTTPTests(unittest.TestCase):
                 connection.request(
                     "GET",
                     "/dachs/api/auth-preview",
-                    headers={"Cookie": f"open_dachs_session={token}"},
+                    headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **({"Cookie": f"open_dachs_session={token}"})} ,
                 )
                 response = connection.getresponse()
                 body = json.loads(response.read().decode("utf-8"))
@@ -1234,7 +1234,7 @@ class BackupRestoreHTTPTests(unittest.TestCase):
                 if payload_data is not None:
                     headers["Content-Type"] = "application/json"
                     body = json.dumps(payload_data)
-                connection.request(method, path, body=body, headers=headers)
+                connection.request(method, path, body=body, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
                 response = connection.getresponse()
                 raw = response.read().decode("utf-8")
                 result = json.loads(raw) if raw else {}
@@ -1417,7 +1417,7 @@ class BackupRestoreHTTPTests(unittest.TestCase):
                     "POST",
                     path,
                     body=json.dumps(payload_data),
-                    headers=headers,
+                    headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} ,
                 )
                 response = connection.getresponse()
                 body = json.loads(response.read().decode("utf-8"))

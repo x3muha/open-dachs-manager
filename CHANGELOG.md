@@ -1,5 +1,37 @@
 # Änderungsverlauf
 
+## V3 1.9.0 - 2026-12-09
+
+Serielle Zuverlässigkeit
+
+- Der Serialworker meldet eine unklare Zuordnung der Antworten (fehlendes ACK, Rauschen, ungültige CRC, Restdaten, doppelte Geräte-Sequenz) weiterhin als dauerhafte Sperre, hält aber jetzt den **ersten Auslöser** fest: `origin_reason` mit Phase, Methode, Block, Austauschnummer und bei doppelter Sequenz den beteiligten Zahlen. Abgelehnte Folgeanfragen werden getrennt gezählt und überschreiben den Ursprung nicht.
+- Eine bekannte Ursache falscher Sperren ist behoben: Die Geräte-Sequenz wird beim Umbruch der Host-Paketnummer auf 0 neu aufgesetzt, gleiche Nummern über diese Grenze gelten nicht mehr als Replay. Das trat im automatischen Zähler-Reset auf; seit der Korrektur wurde an einer Referenzanlage keine neue Sperre beobachtet (kurzer Beobachtungszeitraum, kein Dauerbeleg). Jede weitere Sperre nennt jetzt die beteiligten Zahlen.
+- Die Oberfläche zeigt die Frische der seriellen Daten ehrlich (`serial_health`, „Serielle Daten veraltet“ / „Seriell gestört“) statt dauerhaft „verbunden“. `/healthz` bleibt kompatibel; neu liefert `/healthz?deep=1` bei gestörter Strecke HTTP 503.
+- Der automatische Zähler-Reset prüft vor jeder Serialsitzung den gecachten Motorstatus, wartet bei stehendem Motor 300 s statt 60 s und öffnet bei altem Cache keine Sitzung.
+- Aktualisierungs-Ruhigstellung und Hilfsdienst gehärtet; der Release-Workflow baut in einer hash-gesperrten Umgebung, vergleicht zwei Builds byteweise und testet das gebaute Artefakt separat. Details: `docs/HARDENING-RECOVERY.md`.
+- `OPEN_DACHS_PUBLIC_ORIGIN` pinnt bei Reverse-Proxy mit umgeschriebenem Host den externen Origin und setzt Secure-Cookies.
+
+Bedienung
+
+- `Dachs Ein/Aus` und `Entstören` brauchen nur noch die Bestätigungs-Checkbox, wie die Tasten am Gerät: keine Motorstatus-, Temperatur- oder Wiederanlaufsperre mehr. Der Schalter `OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED` entfällt; eine alte Zeile wird ignoriert. Entstören verlangt weiter eine aktive Störung, Ein/Aus keinen Hand-/Aktortest. Auth 3, ein Schreibtelegramm, Rücklesung, Abmeldung und Prüfprotokoll bleiben unverändert.
+- Zweizeiliger, touchfreundlicher Kopfbereich (Titel und Status oben, Registerkarten darunter) und ein eigenes Projekt-Icon.
+- Lokaler Bedienplatz: Neuinstallationen starten mit Port 8085 und der Rolle Gast; ein Warnhinweis erklärt die Folgen der Rolle Admin. Bestehende Einstellungen bleiben unverändert.
+- CLI: neue lesende Befehle `status`, `network` und `faults`, `--json`, einheitliche Exit-Codes. TUI: Status-, Netzschutz-, Prüfprotokoll- und Hilfeansicht, Blocksprung, Filter, Rückfragen vor Schreiben und Verwerfen, Schutz kleiner Terminals.
+- Wartungs-PDF: Die Kennzahlenzeile wird nicht mehr abgeschnitten. „Lokales Archiv“ gehört jetzt „auf diesem Gerät“.
+
+Leistung und Diagnose
+
+- Verlaufsdiagramme: exakter abgeleiteter Beschleuniger (Sidecar), kurzer Antwort-Cache mit Single-Flight statt HTTP 503 bei mehreren Tabs; Hintergrund-Tabs fragen den Verlauf nicht mehr ab.
+- Die API-Token-Prüfung wartet nicht mehr auf den Schreib-Lock (5-s-Positivcache, sofortiger Widerruf im Dienst); die stündliche Verdichtung hält die Sperre nur noch je Zeitabschnitt.
+- `OPEN_DACHS_LOG_LEVEL` (`WARNING`, `INFO`, `DEBUG`) schaltet Journal-Logging für Statuswechsel, langsame Requests, HTTP-Fehler und Pausen einzelner Browser-Abfragen; ohne Tokens, Bodies und Query-Strings.
+
+Aufgeräumt
+
+- Der temporäre Phase-6-RAM-Verifikationslogger wurde entfernt. `phase6_verify.json` wird ignoriert; vorhandene Logdaten unter `phase6-verify/` können gelöscht werden.
+- Ungenutzte Konstanten und Methoden entfernt, Dokumentation und Screenshots aktualisiert.
+- Der Aktualisierungs-Helfer trägt jetzt die Version 1.1.0 (gehärtete Datenbanksicherung, Ruhigstellen des Serialworkers vor dem Dienststopp, Gesundheitsprüfung am konfigurierten Host). Spätere automatische Aktualisierungen setzen diese Version voraus; sie wird mit `install.sh` installiert.
+- Hinweis zur Aktualisierung: Dieses Release ist nicht für die automatische Aktualisierung freigegeben (`auto_eligible: false`). Das Datenbankschema bleibt unverändert; ein Rückfall auf die vorherige Version ist möglich.
+
 ## V3 1.8.20 - 2026-11-25
 
 - Netzfrequenz-Raster, Kurve und Hoverpunkt teilen nun exakt dieselbe reale

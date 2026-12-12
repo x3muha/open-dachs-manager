@@ -256,8 +256,11 @@ async function boot() {
     await loadBlock(state.selectedBlock);
     refreshMonitorStatus();
     refreshAudit();
-    state.refreshTimer = setInterval(refreshLive, 1100);
+    state.refreshTimer = setInterval(() => { updateConnection(); refreshLive(); }, 1100);
     state.chartTimer = setInterval(() => {
+      // Background tabs must not keep polling the (expensive) history endpoint;
+      // the first tick after the tab becomes visible again refreshes immediately.
+      if (document.hidden) return;
       if (state.selectedView === "monitorView" && historyAutoRefreshDue()) refreshCharts();
       if (state.selectedView === "operatorView" && Date.now() - state.operator.lastCompletedAt >= 15000) refreshOperatorChart();
     }, 6500);
@@ -376,7 +379,8 @@ function seriesValue(id) {
 
 const SENSOR_SERIES = new Set(["dachs_austritt", "dachs_eintritt", "vorlauf", "ruecklauf", "kuehlwasser", "regler", "abgas_motor", "kapsel", "abgas_hka"]);
 const NUMERIC_SENSOR_SERIES = new Set([...SENSOR_SERIES, "drehzahl", "wirkleistung"]);
-const INVALID_SENSOR_VALUES = new Set([-1, 0, 90, 127, 255]);
+// Decoded temperatures alone do not identify a sensor sentinel.
+// Keep established per-series ranges, not undocumented value blacklists.
 
 function isInvalidSensor(seriesId, row) {
   if (!row) return false;
@@ -386,8 +390,8 @@ function isInvalidSensor(seriesId, row) {
   // rules belong in this numeric validity filter.
   if (!NUMERIC_SENSOR_SERIES.has(seriesId)) return false;
   const value = numeric(row.value);
-  if (value === null) return true;
-  if (SENSOR_SERIES.has(seriesId) && INVALID_SENSOR_VALUES.has(value)) return true;
+  if (row.value === null || row.value === undefined || String(row.value).trim() === ""
+      || !/[0-9]/.test(String(row.value)) || !Number.isFinite(value)) return true;
   if (seriesId === "drehzahl" && (value < 0 || value > 3000)) return true;
   if (seriesId === "wirkleistung" && (value < -6 || value > 6)) return true;
   if (seriesId === "abgas_motor" && (value < 0 || value > 600)) return true;
@@ -1777,20 +1781,31 @@ function updateConnection() {
   const monitor = state.live?.monitor || {};
   const pill = $("connectionSummary");
   if (monitor.serial_enabled === false) { pill.textContent = "Web-Polling pausiert"; pill.className = "status-pill neutral"; return; }
+  const health = monitor.serial_health;
+  const elapsed = state.liveReceivedAt == null ? 0 : Math.max(0, (performance.now() - state.liveReceivedAt) / 1000);
+  const age = Number.isFinite(health?.data_age_seconds) ? health.data_age_seconds + elapsed : null;
+  $("lastUpdate").textContent = age == null ? "Messdatenalter unbekannt" : "Messdatenalter " + Math.floor(age) + " s";
+  if (state.liveFetchFailed) { pill.textContent = "Verbindung zur Web-API gestört"; pill.className = "status-pill error"; return; }
+  if (health && (!health.ok || age == null || age < 0 || age > health.max_age_seconds)) {
+    pill.textContent = (health.status === "stale" || (health.ok && age > health.max_age_seconds)) ? "Serielle Daten veraltet" : "Seriell gestört";
+    pill.className = "status-pill error";
+    return;
+  }
   if (!monitor.last_cycle) { pill.textContent = "Warte auf serielle Messung"; pill.className = "status-pill neutral"; return; }
   if (monitor.last_error && !monitor.ok_blocks) { pill.textContent = "Seriell gestört"; pill.className = "status-pill error"; return; }
   pill.textContent = `Seriell OK · ${monitor.ok_blocks}/${monitor.polled_blocks || (state.schema?.fast_monitor_blocks || []).length} Blöcke`;
   pill.className = `status-pill ${monitor.last_error ? "warn" : "ok"}`;
-  $("lastUpdate").textContent = `letzter Zyklus ${new Date(monitor.last_cycle).toLocaleTimeString("de-DE")}`;
 }
 
 async function refreshLive() {
   try {
     state.live = await api("/api/live");
+    state.liveReceivedAt = performance.now();
+    state.liveFetchFailed = false;
     renderOverview();
     updateConnection();
     refreshMonitorStatus();
-  } catch (_) { /* api handles session loss */ }
+  } catch (_) { state.liveFetchFailed = true; updateConnection(); /* api handles session loss */ }
 }
 
 function refreshMonitorStatus() {
@@ -3367,7 +3382,7 @@ function renderLocalAccessSettings() {
   const settings = state.system.localAccessSettings;
   if (!settings) return;
   $("localAccessEnabled").checked = Boolean(settings.enabled);
-  $("localAccessPort").value = settings.port ?? 80;
+  $("localAccessPort").value = settings.port ?? 8085;
   $("localAccessRole").value = settings.role === "guest" ? "guest" : "admin";
   const role = settings.role === "guest" ? "Gast · nur lesen" : "Admin · lesen und schreiben";
   const status = $("localAccessStatus");
@@ -3616,59 +3631,26 @@ function motorStatusLabel(code) {
   return motorStatusCatalog().get(Number(code)) || "Unbekannter Status";
 }
 
-function median(values) {
-  if (!values.length) return null;
-  const ordered = [...values].sort((a, b) => a - b);
-  const middle = Math.floor(ordered.length / 2);
-  return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
-}
-
-function buildChartRunBands(points, windowRange) {
+function buildChartRunBands(segments, windowRange) {
   if (!windowRange || !Number.isFinite(windowRange.start) || !Number.isFinite(windowRange.end)) return [];
-  const samples = (points || []).map((point) => ({
-    time: new Date(point.recorded_at).getTime(),
-    rpm: numeric(point.value),
-  })).filter((point) => Number.isFinite(point.time) && point.rpm !== null && point.rpm >= 0 && point.rpm <= 3000)
-    .sort((a, b) => a.time - b.time);
-  if (!samples.length) return [];
-  const diffs = samples.slice(1).map((point, index) => point.time - samples[index].time).filter((value) => value > 0);
-  const duration = windowRange.end - windowRange.start;
-  const bucketGap = Math.max(1000, duration / 2000);
-  const observedGap = median(diffs);
-  // A regular observed interval is trustworthy only while it is plausible
-  // for the server's 2,000-point reduction of the selected window.  Two lone
-  // points hours apart must not redefine that outage as the normal cadence.
-  const observedTrusted = Number.isFinite(observedGap)
-    && observedGap <= Math.max(60_000, bucketGap * 2);
-  const expectedGap = observedTrusted ? observedGap : bucketGap;
-  // Consecutive non-empty server buckets can place their first samples almost
-  // two bucket widths apart.  Keep a small margin above that, but do not carry
-  // a known RPM state across several empty buckets: that would paint a real
-  // history outage red or green instead of leaving it neutral.
-  const maximumGap = Math.max(
-    60_000,
-    Math.min(6 * 3600_000, Math.max(bucketGap * 2.5, observedTrusted ? observedGap * 2.5 : 0)),
-  );
+  // Only the independent B24 transition/heartbeat timeline establishes coverage.
+  // Extrema-selected RPM points have irregular, per-field timestamps and cannot
+  // distinguish decimation from an outage. Missing/backfilling status stays blank.
+  const intervals = (segments || []).filter((segment) =>
+    Number.isInteger(segment.status) && motorStatusTone(segment.status) === "running"
+  ).map((segment) => ({
+    start: Math.max(windowRange.start, Date.parse(segment.from)),
+    end: Math.min(windowRange.end, Date.parse(segment.to)),
+  })).filter((segment) => Number.isFinite(segment.start) && Number.isFinite(segment.end)
+    && segment.end > segment.start).sort((a, b) => a.start - b.start);
   const bands = [];
-  const append = (from, to, running) => {
-    const start = Math.max(windowRange.start, from);
-    const end = Math.min(windowRange.end, to);
-    if (!(end > start)) return;
+  for (const interval of intervals) {
     const previous = bands[bands.length - 1];
-    if (previous && previous.running === running && start <= previous.end + 1) previous.end = end;
-    else bands.push({ start, end, running });
-  };
-  samples.forEach((point, index) => {
-    const next = samples[index + 1];
-    let start = point.time;
-    if (index === 0 && point.time - windowRange.start <= maximumGap) start = windowRange.start;
-    let end;
-    if (next && next.time - point.time <= maximumGap) end = next.time;
-    else if (next) end = point.time + Math.min(expectedGap, maximumGap);
-    else if (windowRange.end - point.time <= maximumGap) end = windowRange.end;
-    else end = point.time + Math.min(expectedGap, maximumGap);
-    append(start, end, point.rpm > 0);
-  });
+    // Coalesce touching running states BEFORE alpha filling, avoiding seams and
+    // darker overlaps. No gap tolerance or rounding across unknown intervals.
+    if (previous && interval.start <= previous.end) previous.end = Math.max(previous.end, interval.end);
+    else bands.push({ ...interval, running: true });
+  }
   return bands;
 }
 
@@ -3693,7 +3675,7 @@ function chartTimeLabel(timestamp, duration) {
 }
 
 function chartPoints(series) {
-  return series.flatMap((item) => (item.points || []).map((point) => ({ ...point, item, number:numeric(point.value), time:new Date(point.recorded_at).getTime() })))
+  return series.flatMap((item) => (item.points || []).map((point) => ({ ...point, item, number:chartPointNumber(point.value), time:new Date(point.recorded_at).getTime() })))
     .filter((point) => Number.isFinite(point.time) && point.number !== null && !isInvalidSensor(point.item.id, point));
 }
 
@@ -3790,7 +3772,22 @@ function formatAxisTick(value, step, group = "") {
   return Number(value).toFixed(digits).replace(/\.0+$/, "");
 }
 
-function nearestChartPoint(data, time) {
+// Total point cap: up to four extrema/endpoints per server bucket. Sparse
+// samples must never redefine an outage as the normal sampling cadence.
+const CHART_POINT_LIMIT = 2000;
+const CHART_BUCKET_POINTS = 4;
+function chartMaximumGap(start, end) {
+  const bucketWidth = Math.max(1000, (end - start) / (CHART_POINT_LIMIT / CHART_BUCKET_POINTS));
+  return Math.max(60_000, Math.min(6 * 3600_000, bucketWidth * 2.5));
+}
+
+function chartPointNumber(value) {
+  if (value === null || value === undefined || String(value).trim() === "" || !/[0-9]/.test(String(value))) return null;
+  const number = numeric(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function nearestChartPoint(data, time, maximumDistance = 60_000) {
   if (!data.length) return null;
   let best = data[0];
   let distance = Math.abs(best.time - time);
@@ -3802,7 +3799,7 @@ function nearestChartPoint(data, time) {
       distance = candidateDistance;
     }
   }
-  return best;
+  return distance <= maximumDistance ? best : null;
 }
 
 function chartValueText(value, unit) {
@@ -3826,11 +3823,12 @@ function drawChartHover(ctx, pointer, visibleSeries, dataById, start, end, left,
   const hoverTime = start + ((pointer.hoverX - left) / Math.max(1, plotW)) * (end - start);
   const samples = [];
   for (const item of visibleSeries) {
-    const point = nearestChartPoint(dataById.get(item.id) || [], hoverTime);
-    if (!point) continue;
+    const point = nearestChartPoint(dataById.get(item.id) || [], hoverTime, chartMaximumGap(start, end) / 2);
+    if (!point || point.number === null) { samples.push({ item, point: null }); continue; }
     const axis = axisConfig && axisConfig.right.ids.includes(item.id) ? rightScale : leftScale;
     const y = chartAxisY(axis, point.number, top, plotH);
-    samples.push({ item, point, y });
+    const x = left + ((point.time - start) / Math.max(1, end - start)) * plotW;
+    samples.push({ item, point, x, y });
   }
   if (!samples.length) return;
 
@@ -3844,24 +3842,29 @@ function drawChartHover(ctx, pointer, visibleSeries, dataById, start, end, left,
   ctx.stroke();
   ctx.setLineDash([]);
   for (const sample of samples) {
+    if (!sample.point) continue;
     ctx.fillStyle = sample.item.color;
     ctx.strokeStyle = "#ffffff";
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(pointer.hoverX, sample.y, 4.5, 0, Math.PI * 2);
+    ctx.arc(sample.x, sample.y, 4.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   }
 
-  const title = new Date(hoverTime).toLocaleString("de-DE", {
+  const sampleTime = (time) => new Date(time).toLocaleString("de-DE", {
     day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
   });
-  const lines = samples.map(({ item, point }) => `${item.title}: ${chartValueText(point.number, item.unit)}`);
+  const title = `Cursor: ${sampleTime(hoverTime)}`;
+  const lines = samples.map(({ item, point }) => point
+    ? `${item.title}: ${chartValueText(point.number, item.unit)} · Messung ${sampleTime(point.time)}`
+    : `${item.title}: keine Daten`);
   ctx.font = "11px system-ui";
   const boxWidth = Math.min(width - 16, Math.max(190, ...[title, ...lines].map((line) => ctx.measureText(line).width + 32)));
   const boxHeight = 28 + lines.length * 17;
   let boxX = pointer.hoverX + 12;
   if (boxX + boxWidth > width - 8) boxX = pointer.hoverX - boxWidth - 12;
+  boxX = Math.max(8, Math.min(width - boxWidth - 8, boxX));
   let boxY = Number.isFinite(pointer.hoverY) ? pointer.hoverY + 12 : top + 8;
   boxY = Math.max(top + 8, Math.min(top + plotH - boxHeight - 8, boxY));
   ctx.fillStyle = "rgba(22, 34, 39, .94)";
@@ -3881,7 +3884,7 @@ function drawChartHover(ctx, pointer, visibleSeries, dataById, start, end, left,
     ctx.fillStyle = sample.item.color;
     ctx.fillRect(boxX + 10, boxY + 23 + index * 17, 7, 7);
     ctx.fillStyle = "#ffffff";
-    ctx.fillText(line, boxX + 22, boxY + 30 + index * 17);
+    ctx.fillText(line, boxX + 22, boxY + 30 + index * 17, boxWidth - 30);
   });
   ctx.restore();
 }
@@ -3918,19 +3921,15 @@ function drawChart(canvas, series, rangeHours, group, requestedWindow = null) {
   for (const item of visibleSeries) {
     const data = (item.points || []).map((point) => ({
       time: new Date(point.recorded_at).getTime(),
-      number: numeric(point.value),
-      // Keep the received value for isInvalidSensor(). Without this field
-      // numeric(undefined) becomes 0 and every temperature/exhaust point
-      // was incorrectly filtered as an invalid sensor value.
-      value: point.value,
+      number: isInvalidSensor(item.id, point) ? null : chartPointNumber(point.value),
     }))
-      .filter((point) => Number.isFinite(point.time) && point.number !== null && !isInvalidSensor(item.id, point) && point.time >= start && point.time <= end)
+      .filter((point) => Number.isFinite(point.time) && point.time >= start && point.time <= end)
       .sort((a,b)=>a.time-b.time);
     dataById.set(item.id, data);
   }
   let leftScale, rightScale;
   if (dualAxis) {
-    const valuesFor = (axis) => visibleSeries.flatMap((item) => axis.ids.includes(item.id) ? (dataById.get(item.id) || []).map((point) => point.number) : []);
+    const valuesFor = (axis) => visibleSeries.flatMap((item) => axis.ids.includes(item.id) ? (dataById.get(item.id) || []).filter((point) => point.number !== null).map((point) => point.number) : []);
     leftScale = lowerBoundScale(valuesFor(axisConfig.left), axisConfig.left.preferredMax, axisConfig.left.includeNegative);
     rightScale = lowerBoundScale(valuesFor(axisConfig.right), axisConfig.right.preferredMax, axisConfig.right.includeNegative);
   } else {
@@ -3961,7 +3960,17 @@ function drawChart(canvas, series, rangeHours, group, requestedWindow = null) {
     if (!data.length) continue;
     const axis = dualAxis && axisConfig.right.ids.includes(item.id) ? rightScale : leftScale;
     ctx.strokeStyle=item.color; ctx.lineWidth=2.2; ctx.beginPath();
-    data.forEach((point,index)=>{const x=left+((point.time-start)/Math.max(1,end-start))*plotW;const y=chartAxisY(axis,point.number,top,plotH);if(index)ctx.lineTo(x,y);else ctx.moveTo(x,y);}); ctx.stroke();
+    let previous = null;
+    const maximumGap = chartMaximumGap(start, end);
+    data.forEach((point) => {
+      if (point.number === null) { previous = null; return; }
+      const x = left + ((point.time - start) / Math.max(1, end - start)) * plotW;
+      const y = chartAxisY(axis, point.number, top, plotH);
+      if (previous && point.time - previous.time <= maximumGap) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+      previous = point;
+    });
+    ctx.stroke();
   }
   if (noStoredPoints || !visibleSeries.length || !visible.length) { ctx.fillStyle=colors.ink; ctx.font="13px system-ui"; ctx.textAlign="center"; ctx.fillText(noStoredPoints ? "Noch keine gespeicherten Messwerte" : "Alle Werte ausgeblendet", left+plotW/2, top+plotH/2); ctx.textAlign="left"; }
   ctx.fillStyle=colors.ink; ctx.textAlign="left"; ctx.fillText(chartTimeLabel(start, end - start),left,height-8); ctx.textAlign="right"; ctx.fillText(chartTimeLabel(end, end - start),left+plotW,height-8); ctx.textAlign="left";
@@ -4236,6 +4245,7 @@ function resetChartZoom() {
   state.chartZoomRange = null;
   ["temperatureChart", "motorChart", "motorStatusChart", "frequencyChart", "exhaustChart"].forEach((id) => state.chartPointers.delete($(id)));
   redrawAllCharts();
+  refreshCharts();
 }
 
 function bindChartZoom(canvas, group) {
@@ -4256,7 +4266,27 @@ function bindChartZoom(canvas, group) {
     state.chartPointers.set(canvas,{dragging:true,startX:point.x,currentX:point.x,hoverX:point.x,hoverY:point.y,pointerId:event.pointerId}); canvas.setPointerCapture?.(event.pointerId); event.preventDefault(); redrawChartGroup(group);
   });
   canvas.addEventListener("pointermove", (event) => { const point=position(event); const pointer=state.chartPointers.get(canvas); if (pointer?.dragging) state.chartPointers.set(canvas,{...pointer,currentX:point.x,hoverX:point.x,hoverY:point.y}); else state.chartPointers.set(canvas,{hoverX:point.x,hoverY:point.y,dragging:false}); redrawChartGroup(group); });
-  canvas.addEventListener("pointerup", (event) => { const pointer=state.chartPointers.get(canvas); if (!pointer?.dragging || pointer.pointerId !== event.pointerId) return; const geometry=state.chartGeometries.get(canvas); const point=position(event); const endX=point.x; if (geometry && Math.abs(endX-pointer.startX)>=8) { const x1=Math.max(geometry.left,Math.min(geometry.left+geometry.width,pointer.startX)); const x2=Math.max(geometry.left,Math.min(geometry.left+geometry.width,endX)); state.chartZoomRange={start:geometry.start+(Math.min(x1,x2)-geometry.left)/geometry.width*(geometry.end-geometry.start),end:geometry.start+(Math.max(x1,x2)-geometry.left)/geometry.width*(geometry.end-geometry.start)}; } state.chartPointers.set(canvas,{dragging:false,hoverX:endX,hoverY:point.y}); canvas.releasePointerCapture?.(event.pointerId); redrawAllCharts(); event.preventDefault(); });
+  canvas.addEventListener("pointerup", (event) => {
+    const pointer = state.chartPointers.get(canvas);
+    if (!pointer?.dragging || pointer.pointerId !== event.pointerId) return;
+    const geometry = state.chartGeometries.get(canvas);
+    const point = position(event);
+    const endX = point.x;
+    let changed = false;
+    if (geometry && geometry.width > 0 && Math.abs(endX - pointer.startX) >= 8) {
+      const x1 = Math.max(geometry.left, Math.min(geometry.left + geometry.width, pointer.startX));
+      const x2 = Math.max(geometry.left, Math.min(geometry.left + geometry.width, endX));
+      // Ignore drags that collapse at the same plot edge (including ms rounding).
+      const start = Math.round(geometry.start + (Math.min(x1, x2) - geometry.left) / geometry.width * (geometry.end - geometry.start));
+      const end = Math.round(geometry.start + (Math.max(x1, x2) - geometry.left) / geometry.width * (geometry.end - geometry.start));
+      if (end > start) { state.chartZoomRange={start: start, end: end}; changed = true; }
+    }
+    state.chartPointers.set(canvas, { dragging:false, hoverX:endX, hoverY:point.y });
+    canvas.releasePointerCapture?.(event.pointerId);
+    redrawAllCharts();
+    if (changed) refreshCharts();
+    event.preventDefault();
+  });
   canvas.addEventListener("pointerleave", () => { const pointer=state.chartPointers.get(canvas); if (pointer?.dragging) return; state.chartPointers.delete(canvas); redrawChartGroup(group); });
   if (group === "motorStatus") canvas.addEventListener("keydown", (event) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End", "Escape"].includes(event.key)) return;
@@ -4313,8 +4343,9 @@ async function refreshCharts() {
   }
   state.chartRefresh.inFlight = true;
   state.chartRefresh.pending = false;
+  let selection;
   try {
-    const selection = historySelection();
+    selection = historySelection();
     $("historyRangeStatus").textContent = `Lade Diagramme · ${selection.label}`;
     const groups = {
       temperature: ["kuehlwasser", "dachs_eintritt", "kapsel", "regler"],
@@ -4325,12 +4356,14 @@ async function refreshCharts() {
     const ids = Object.values(groups).flat();
     const chartItems = (state.schema.series || []).filter((item) => ids.includes(item.id));
     const params = new URLSearchParams(selection.query);
-    params.set("limit", "2000");
+    params.set("limit", String(CHART_POINT_LIMIT));
     params.set("series", JSON.stringify(chartItems.map(({ id, block, key }) => ({ id, block, key }))));
     const [batch, motorStatus] = await Promise.all([
       api(`/api/history-batch?${params.toString()}`),
       api(`/api/motor-status-history?${selection.query}`),
     ]);
+    // A newer zoom/preset wins even while an older request is in flight.
+    if (selection.query !== historySelection().query) return;
     const responseStart = new Date(batch.from).getTime();
     const responseEnd = new Date(batch.to).getTime();
     state.historyWindow = Number.isFinite(responseStart) && Number.isFinite(responseEnd) && responseEnd > responseStart
@@ -4344,7 +4377,7 @@ async function refreshCharts() {
     state.chartSeries.motor = historyFor(groups.motor);
     state.chartSeries.frequency = historyFor(groups.frequency);
     state.chartSeries.exhaust = historyFor(groups.exhaust);
-    state.chartRunBands = buildChartRunBands(batch.series?.drehzahl || [], state.historyWindow);
+    state.chartRunBands = buildChartRunBands(motorStatus.segments || [], state.historyWindow);
     state.motorStatusSegments = motorStatus.segments || [];
     state.motorStatusBackfillComplete = motorStatus.backfill_complete !== false;
     $("historyRangeStatus").textContent = `Aktiv: ${selection.label} · ${chartItems.length} Kurven · Motorstatus${state.motorStatusBackfillComplete ? "" : " · ältere Statusdaten werden nachgetragen"}`;
@@ -4355,7 +4388,7 @@ async function refreshCharts() {
     bindChartZoom($("temperatureChart"), "temperature"); bindChartZoom($("motorChart"), "motor"); bindChartZoom($("motorStatusChart"), "motorStatus"); bindChartZoom($("frequencyChart"), "frequency"); bindChartZoom($("exhaustChart"), "exhaust");
     redrawAllCharts();
   } catch (error) {
-    $("historyRangeStatus").textContent = `Fehler: ${error.message}`;
+    if (!selection || selection.query === historySelection().query) $("historyRangeStatus").textContent = `Fehler: ${error.message}`;
   } finally {
     state.chartRefresh.lastCompletedAt = Date.now();
     state.chartRefresh.inFlight = false;
@@ -4428,17 +4461,21 @@ function drawOperatorChart() {
   for (const item of state.operator.series || []) {
     const spec = specs[item.id];
     if (!spec) continue;
-    const points = (item.points || []).map((point) => ({ time: new Date(point.recorded_at).getTime(), value: numeric(point.value) }))
-      .filter((point) => Number.isFinite(point.time) && point.value !== null && point.time >= start && point.time <= end)
+    const points = (item.points || []).map((point) => ({ time: new Date(point.recorded_at).getTime(), value: chartPointNumber(point.value) }))
+      .filter((point) => Number.isFinite(point.time) && point.time >= start && point.time <= end)
       .sort((first, second) => first.time - second.time);
-    pointCount += points.length;
+    pointCount += points.filter((point) => point.value !== null).length;
     ctx.strokeStyle = spec.color;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    points.forEach((point, index) => {
+    let previous = null;
+    points.forEach((point) => {
+      if (point.value === null) { previous = null; return; }
       const x = left + (point.time - start) / span * plotW;
       const y = top + (1 - Math.max(0, Math.min(spec.max, point.value)) / spec.max) * plotH;
-      if (index) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      if (previous && point.time - previous.time <= chartMaximumGap(start, end)) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+      previous = point;
     });
     ctx.stroke();
   }
@@ -4466,12 +4503,15 @@ async function refreshOperatorChart() {
     const chartItems = (state.schema.series || []).filter((item) => ids.includes(item.id));
     const params = new URLSearchParams({ hours: "2", limit: "1200" });
     params.set("series", JSON.stringify(chartItems.map(({ id, block, key }) => ({ id, block, key }))));
-    const batch = await api(`/api/history-batch?${params.toString()}`);
+    const [batch, motorStatus] = await Promise.all([
+      api(`/api/history-batch?${params.toString()}`),
+      api("/api/motor-status-history?hours=2"),
+    ]);
     const start = new Date(batch.from).getTime();
     const end = new Date(batch.to).getTime();
     state.operator.window = Number.isFinite(start) && Number.isFinite(end) && end > start ? { start, end } : null;
     state.operator.series = chartItems.map((item) => ({ ...item, points: batch.series?.[item.id] || [] }));
-    state.operator.runBands = buildChartRunBands(batch.series?.drehzahl || [], state.operator.window);
+    state.operator.runBands = buildChartRunBands(motorStatus.segments || [], state.operator.window);
     state.operator.lastCompletedAt = Date.now();
     if (status) status.textContent = `Letzte 2 Stunden · aktualisiert ${new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
     drawOperatorChart();
@@ -4484,7 +4524,9 @@ async function refreshOperatorChart() {
 }
 
 function historySelection() {
-  const request = state.historyRequest || { mode: "hours", hours: 24 };
+  const request = state.chartZoomRange
+    ? { mode: "dates", ...state.chartZoomRange }
+    : state.historyRequest || { mode: "hours", hours: 24 };
   if (request.mode === "hours") {
     const hours = Number(request.hours);
     if (!Number.isInteger(hours) || hours < 1 || hours > 720) throw new Error("Stunden müssen eine ganze Zahl von 1 bis 720 sein");

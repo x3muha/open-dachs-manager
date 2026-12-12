@@ -5,7 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="open-dachs-base-path" content="__OPEN_DACHS_BASE_PATH__">
   <title>Open Dachs Manager</title>
-  <link rel="stylesheet" href="static/style.css?v=50">
+  <link rel="icon" type="image/svg+xml" href="static/favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="static/favicon-32.png">
+  <link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+  <link rel="stylesheet" href="static/style.css?v=51">
 </head>
 <body>
   <div id="loginView" class="login-shell">
@@ -639,7 +642,7 @@
             <form id="historyDateForm" class="history-date-form"><label>Startdatum/-zeit<input id="historyStart" type="datetime-local"></label><label>Enddatum/-zeit<input id="historyEnd" type="datetime-local"></label><button id="applyHistoryRange" class="primary" type="submit">Zeitraum laden</button></form>
             <button id="resetHistoryRange" type="button">Letzte 24 Stunden</button>
           </div>
-          <div class="history-state-key" aria-label="Laufzustand in den Diagrammen"><span class="running">Dachs läuft</span><span class="stopped">Dachs steht</span><span class="unknown">Keine Messdaten</span></div>
+          <div class="history-state-key" aria-label="Laufzustand in den Diagrammen"><span class="running">Dachs läuft</span><span class="unknown">Kein bestätigter Motorlauf / Datenlücke</span></div>
           <div id="historyRangeStatus" class="history-range-status muted">Aktiv: letzte 24 Stunden</div>
         </section>
         <section class="panel"><div class="section-head"><div><p class="eyebrow">TEMPERATUREN</p><h3>Dachs-Vorlauf, Dachs-Rücklauf, Kapsel und Regler</h3><p class="chart-help muted">Vorlauf = Kühlwasser Motor · Rücklauf = Dachs-Eintritt</p></div><div class="chart-tools"><button type="button" data-action="reset-chart-zoom" data-chart-group="temperature" hidden>Zoom zurücksetzen</button></div></div><canvas id="temperatureChart" class="chart" height="320"></canvas><div id="temperatureLegend" class="chart-legend"></div></section>
@@ -683,7 +686,7 @@
           <div><p class="eyebrow">LIVE · BLOCK 104</p><h3 id="maintenanceStatusTitle">Wartungsstatus noch nicht gelesen</h3><div id="maintenanceStatusMetrics" class="maintenance-status-metrics"></div></div>
         </section>
         <section class="panel">
-          <div class="section-head"><div><p class="eyebrow">LOKALES ARCHIV AUF DEM PI</p><h3>Anlagen-Snapshots und Online-Wartungsprotokolle</h3></div></div>
+          <div class="section-head"><div><p class="eyebrow">LOKALES ARCHIV AUF DIESEM GERÄT</p><h3>Anlagen-Snapshots und Online-Wartungsprotokolle</h3></div></div>
           <div class="table-wrap"><table class="data-table"><thead><tr><th>Nr.</th><th>Erstellt</th><th>Status</th><th>Monteur</th><th>Betriebsstunden</th><th>Pflichtbackup</th><th>Exporte</th><th>Aktionen</th></tr></thead><tbody id="maintenanceReportRows"><tr><td colspan="8" class="muted">Noch keine Berichte.</td></tr></tbody></table></div>
         </section>
         <section id="maintenanceEditor" class="panel maintenance-editor" hidden>
@@ -905,7 +908,7 @@
         </div>
 
         <div id="systemUsersTab" data-system-panel="users">
-          <section class="panel system-create-panel local-access-panel"><div><p class="eyebrow">LOKALER BENUTZER</p><h3>Bedienplatz ohne Web-Login</h3><p class="muted">Öffnet einen zweiten HTTP-Listener ausschließlich auf 127.0.0.1.</p></div><form id="localAccessForm" class="system-create-form local-access-form"><label class="check-label"><input id="localAccessEnabled" type="checkbox"> Lokalen Benutzer aktivieren</label><label>Port<input id="localAccessPort" type="number" min="1" max="65535" step="1" value="80" inputmode="numeric" required></label><label>Rechte<select id="localAccessRole"><option value="admin" selected>Admin · lesen und schreiben</option><option value="guest">Gast · nur lesen</option></select></label><button class="primary" type="submit">Speichern</button><div id="localAccessStatus" class="write-guard-status ok">Deaktiviert · normaler Login bleibt aktiv.</div><a id="localAccessUrl" class="local-access-url" target="_blank" rel="noopener noreferrer" hidden></a></form></section>
+          <section class="panel system-create-panel local-access-panel"><div><p class="eyebrow">LOKALER BENUTZER</p><h3>Bedienplatz ohne Web-Login</h3><p class="muted">Öffnet einen zweiten HTTP-Listener ausschließlich auf 127.0.0.1.</p><p class="muted"><strong>Achtung:</strong> Mit der Rolle Admin darf jeder lokale Prozess und jeder SSH-Tunnel auf diesem Gerät ohne Passwort schreiben. Niemals einen Reverse Proxy auf diesen Port zeigen lassen; sein Upstream bleibt der normale Web-Port.</p></div><form id="localAccessForm" class="system-create-form local-access-form"><label class="check-label"><input id="localAccessEnabled" type="checkbox"> Lokalen Benutzer aktivieren</label><label>Port<input id="localAccessPort" type="number" min="1" max="65535" step="1" value="8085" inputmode="numeric" required></label><label>Rechte<select id="localAccessRole"><option value="admin">Admin · lesen und schreiben</option><option value="guest" selected>Gast · nur lesen</option></select></label><button class="primary" type="submit">Speichern</button><div id="localAccessStatus" class="write-guard-status ok">Deaktiviert · normaler Login bleibt aktiv.</div><a id="localAccessUrl" class="local-access-url" target="_blank" rel="noopener noreferrer" hidden></a></form></section>
           <section id="accountControls" class="panel account-controls"><div><p class="eyebrow">EIGENES KONTO</p><h3>Eigenes Passwort ändern</h3><p class="muted">Mindestens 12 Zeichen. Danach werden deine offenen Sitzungen beendet.</p></div><form id="passwordForm" class="password-form"><label>Bisheriges Passwort<input id="currentWebPassword" type="password" autocomplete="current-password" required></label><label>Neues Passwort<input id="newWebPassword" type="password" minlength="12" autocomplete="new-password" required></label><button class="primary" type="submit">Passwort ändern</button></form></section>
           <section class="panel system-create-panel"><div><p class="eyebrow">NEUER BENUTZER</p><h3>Konto anlegen</h3><p class="muted">Gäste dürfen lesen. Admins dürfen zusätzlich Systemeinstellungen und kontrollierte Dachs-Schreibvorgänge bedienen.</p></div><form id="userCreateForm" class="system-create-form"><label>Benutzername<input id="userCreateName" minlength="3" maxlength="32" pattern="[A-Za-z0-9._-]+" autocomplete="off" required></label><label>Rolle<select id="userCreateRole"><option value="guest">Gast · lesen</option><option value="admin">Admin · lesen und schreiben</option></select></label><label>Startpasswort<input id="userCreatePassword" type="password" minlength="12" autocomplete="new-password" required></label><button class="primary" type="submit">Benutzer anlegen</button></form></section>
           <section class="panel"><div class="section-head"><div><p class="eyebrow">BENUTZERVERWALTUNG</p><h3>Konten und Berechtigungen</h3></div><button id="usersRefresh" type="button">Aktualisieren</button></div><div class="table-wrap"><table class="data-table system-table"><thead><tr><th>Benutzer</th><th>Rolle</th><th>Status</th><th>Neues Passwort</th><th>Aktionen</th></tr></thead><tbody id="userRows"><tr><td colspan="5" class="muted">Benutzer werden geladen …</td></tr></tbody></table></div></section>
@@ -939,7 +942,7 @@
   <div id="dachsControlModal" class="modal-backdrop" hidden>
     <section class="modal-card service-reset-modal" role="dialog" aria-modal="true" aria-labelledby="dachsControlTitle" aria-describedby="dachsControlDescription">
       <div class="section-head"><div><p class="eyebrow">CPU 0 · FLÜCHTIGE BETRIEBSFREIGABE · NUR ADMIN</p><h3 id="dachsControlTitle">Dachs Ein/Aus</h3></div><button id="dachsControlClose" class="icon-button" type="button" aria-label="Schließen">×</button></div>
-      <p id="dachsControlDescription" class="muted">ODM liest Block 22/24, das Ein/Aus-Byte 0x0ea1 und den Handbetrieb zweimal frisch über den exklusiven Serialworker. Ein bedeutet Automatikfreigabe und erzwingt keinen Start. Aus fordert den normalen Stoppablauf an und ist kein Not-Aus. Eine Änderung nutzt Auth 3, genau einen byteerhaltenden Schreibvorgang, exaktes ACK/Echo, doppelte Rücklesung, Auth-0-Cleanup und Audit. Der RAM-Zustand ist flüchtig.</p>
+      <p id="dachsControlDescription" class="muted">Ein setzt die Automatikfreigabe (kein erzwungener Start), Aus fordert den normalen Stopp an. Zustand wird frisch gelesen, geschrieben und rückgelesen.</p>
       <div id="dachsControlPreview" class="service-reset-preview"><p class="muted">Noch keine frische Direktlesung.</p></div>
       <div id="dachsControlStatus" class="write-guard-status neutral" role="status" aria-live="polite">Es wurde noch nichts geschrieben.</div>
       <label class="check-label service-reset-confirm"><input id="dachsControlConfirm" type="checkbox"> <span id="dachsControlConfirmText">Ich bestätige diese einmalige Ein/Aus-Anforderung</span></label>
@@ -949,7 +952,7 @@
   <div id="serviceResetModal" class="modal-backdrop" hidden>
     <section class="modal-card service-reset-modal" role="dialog" aria-modal="true" aria-labelledby="serviceResetTitle" aria-describedby="serviceResetDescription">
       <div class="section-head"><div><p class="eyebrow">CPU 0 · FLÜCHTIGE QUITTIERUNG · NUR ADMIN</p><h3 id="serviceResetTitle">Aktuelle Störung entstören</h3></div><button id="serviceResetClose" class="icon-button" type="button" aria-label="Schließen">×</button></div>
-      <p id="serviceResetDescription" class="muted">ODM liest Servicecode, Störereignis, Motorstatus und fünf sicherheitsrelevante Temperaturen zweimal frisch über den exklusiven Serialworker. Der Vorgang bleibt ohne ausdrücklich fachlich freigegebene Temperatur-/Wiederanlaufpolitik gesperrt. Nur bei Motorstatus 15/16 und sicheren Messwerten folgt genau eine Quittieranforderung an RAM 0x1c9e mit persistentem Neustartschutz, Auth 3, exaktem ACK/Echo, begrenztem Readback, Auth-0-Cleanup und Audit. Der Dachs kann nach erfolgreicher Entstörung bei anliegender Anforderung selbstständig wieder anlaufen.</p>
+      <p id="serviceResetDescription" class="muted">Quittiert die aktuelle Störung wie die Entstör-Taste am Gerät. Der Dachs kann danach bei anliegender Anforderung wieder anlaufen.</p>
       <div id="serviceResetPreview" class="service-reset-preview"><p class="muted">Noch keine frische Direktlesung.</p></div>
       <div id="serviceResetStatus" class="write-guard-status neutral" role="status" aria-live="polite">Es wurde noch nichts geschrieben.</div>
       <label class="check-label service-reset-confirm"><input id="serviceResetConfirm" type="checkbox"> Ich bestätige die einmalige Entstörung der frisch gelesenen aktuellen Störung</label>
@@ -987,7 +990,11 @@
       </div>
       <div class="changelog-list">
         <article class="changelog-entry current">
-          <header><strong>V3 __OPEN_DACHS_VERSION__</strong><time datetime="2026-11-25">25.11.2026</time><span>Aktuell</span></header>
+          <header><strong>V3 __OPEN_DACHS_VERSION__</strong><time datetime="2026-12-09">09.12.2026</time><span>Aktuell</span></header>
+          <ul><li>Serial: Der Serialworker hält den ersten Auslöser einer Sperre fest (<code>origin_reason</code>); eine falsche Sperre bei der Geräte-Sequenz ist behoben.</li><li>Die Oberfläche zeigt die Frische der seriellen Daten ehrlich; <code>/healthz?deep=1</code> liefert bei gestörter Strecke HTTP 503.</li><li>Dachs Ein/Aus und Entstören brauchen nur noch die Bestätigungs-Checkbox, wie die Tasten am Gerät.</li><li>Zweizeiliger, touchfreundlicher Kopfbereich und ein neues Projekt-Icon.</li><li>Neuinstallationen: lokaler Bedienplatz auf Port 8085 mit Rolle Gast, Bestehendes bleibt.</li><li>CLI: neue lesende Befehle <code>status</code>, <code>network</code>, <code>faults</code>; TUI mit Status- und Netzschutzansicht.</li><li>Schnellere Verlaufsdiagramme, ein Antwort-Cache und eine Token-Prüfung ohne Schreib-Lock.</li><li>Der temporäre Phase-6-Logger wurde entfernt; Wartungs-PDF und Texte korrigiert.</li></ul>
+        </article>
+        <article class="changelog-entry">
+          <header><strong>V3 1.8.20</strong><time datetime="2026-11-25">25.11.2026</time></header>
           <ul><li>Netzfrequenz-Raster, Kurve und Hoverpunkt verwenden jetzt exakt dieselbe dynamische Achsenspanne; Werte unter 50 Hz werden nicht mehr optisch nach oben zusammengedrückt.</li><li>Die Netzfrequenzachse bleibt dynamisch, hält 50,000 Hz aber exakt mittig; die größere sichtbare Abweichung plus 0,050 Hz Rand bestimmt beide symmetrischen Grenzen.</li><li>Das Prozessbild zeigt die Betriebsfreigabe und bietet Administratoren die getrennten, bestätigungspflichtigen Aktionen „Dachs Ein“ und „Dachs Aus“.</li><li>Ein bedeutet Automatikfreigabe und erzwingt keinen Start; Aus fordert den regulären Stopp an und ist kein Not-Aus.</li><li>Entstören bleibt ein eigener Vorgang. Beide Pfade lesen den Zustand frisch, nutzen feste serverseitige Adressen, Auth-Level 3, höchstens ein Schreibtelegramm, strenge Rücklesung und Abmeldung auf Auth-Level 0.</li><li>Betriebsstunden je Start stammen jetzt direkt aus Block 38 des Reglers statt aus einer ODM-Berechnung der Block-22-Lebenszeitzähler.</li><li>System → E-Mail bietet deaktivierte SMTP-Benachrichtigungen für Wartung, Fehler, ohne bestätigte ODM-Entstörung verschwundene Fehler und frei konfigurierte Temperaturgrenzen. Texte sind je Kategorie bearbeitbar.</li></ul>
         </article>
         <article class="changelog-entry">
@@ -1095,6 +1102,6 @@
     </section>
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="static/app.js?v=73"></script>
+  <script src="static/app.js?v=76"></script>
 </body>
 </html>

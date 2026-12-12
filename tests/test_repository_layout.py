@@ -24,7 +24,7 @@ class RepositoryLayoutTests(unittest.TestCase):
             project["tool"]["setuptools"]["dynamic"]["version"],
             {"attr": "open_dachs_manager.__version__"},
         )
-        self.assertEqual(__version__, "1.8.20")
+        self.assertEqual(__version__, "1.9.0")
         self.assertEqual(DachsRequestHandler.server_version, f"OpenDachsManager/{__version__}")
         scripts = project["project"]["scripts"]
         self.assertEqual(scripts["open-dachs"], "open_dachs_manager.cli:main")
@@ -45,7 +45,7 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertIn(f"**Projektstatus: Version {__version__}.**", readme)
         self.assertIn(f"Version V3 {__version__}", manual)
         self.assertIn(f"V3 {__version__} wird standardmäßig", manual)
-        self.assertIn(f"Version {__version__} basiert", safety)
+        self.assertIn(f"Version {__version__} wird ohne Garantie bereitgestellt", safety)
 
     def test_touch_operator_view_reuses_process_image_and_has_direct_route(self):
         html = (ROOT / "src/open_dachs_manager/web/index.html").read_text(encoding="utf-8")
@@ -84,9 +84,6 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertIn("--exclude='build'", installer)
         self.assertIn("ODM_MAINTENANCE_LIVE_WRITES=0", installer)
         self.assertIn('! -f "$ODM_DATA_DIR/maintenance_settings.json"', installer)
-        self.assertIn("ODM_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=0", installer)
-        self.assertIn("OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=%s", installer)
-        self.assertIn("ODM_EXISTING_SERVICE_RESET_POLICY", installer)
         self.assertIn("ODM_SMTP_PRIVATE_ALLOWLIST=\"\"", installer)
         self.assertIn("OPEN_DACHS_SMTP_PRIVATE_ALLOWLIST=%s", installer)
         self.assertIn("ODM_EXISTING_SMTP_ALLOWLIST", installer)
@@ -106,52 +103,6 @@ class RepositoryLayoutTests(unittest.TestCase):
         )
         self.assertIn("CapabilityBoundingSet=CAP_NET_BIND_SERVICE", web_service)
         self.assertIn("AmbientCapabilities=CAP_NET_BIND_SERVICE", web_service)
-
-    def test_installer_service_reset_policy_is_fail_closed_and_preserved(self):
-        installer = (ROOT / "install.sh").read_text(encoding="utf-8")
-        marker = "# Manual service-code reset remains fail-closed"
-        start = installer.index(marker)
-        end = installer.index("\n{\n", start)
-        policy_block = installer[start:end]
-
-        cases = (
-            (None, "0"),
-            ("OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=1\n", "1"),
-            ("OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=true\n", "1"),
-            ("OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=0\n", "0"),
-            ("OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=maybe\n", "0"),
-            (
-                "OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=1\n"
-                "OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=0\n",
-                "0",
-            ),
-            (
-                "OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=0\n"
-                "OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=on\n",
-                "1",
-            ),
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "open-dachs-manager.env"
-            for content, expected in cases:
-                with self.subTest(content=content, expected=expected):
-                    if content is None:
-                        config.unlink(missing_ok=True)
-                    else:
-                        config.write_text(content, encoding="utf-8")
-                    completed = subprocess.run(
-                        [
-                            "bash",
-                            "-c",
-                            policy_block
-                            + "\nprintf '%s' \"$ODM_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED\"",
-                        ],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                        env={**os.environ, "ODM_CONFIG_FILE": str(config)},
-                    )
-                    self.assertEqual(completed.stdout, expected)
 
     def test_installer_smtp_private_allowlist_is_root_managed_and_preserved(self):
         installer = (ROOT / "install.sh").read_text(encoding="utf-8")
@@ -490,8 +441,8 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertIn('id="displayStatusHistory"', system_panel)
         self.assertLess(system_panel.index('id="systemStateCards"'), system_panel.index('id="displayStatusHistory"'))
         self.assertLess(system_panel.index('id="displayStatusHistory"'), system_panel.index('id="sootRegenerationCards"'))
-        self.assertIn('static/app.js?v=73', html)
-        self.assertIn('static/style.css?v=50', html)
+        self.assertIn('static/app.js?v=76', html)
+        self.assertIn('static/style.css?v=51', html)
 
         overview_start = app.index("function renderOverview()")
         overview_end = app.index("\nfunction allDashboardFields()", overview_start)
@@ -525,3 +476,14 @@ class RepositoryLayoutTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FaviconAssets(unittest.TestCase):
+    def test_icon_files_are_linked_shipped_and_served_relative_to_the_base_path(self):
+        web = ROOT / "src" / "open_dachs_manager" / "web"
+        html = (web / "index.html").read_text(encoding="utf-8")
+        for name in ("favicon.svg", "favicon-32.png", "apple-touch-icon.png"):
+            self.assertTrue((web / name).is_file(), name)
+            self.assertIn(f'href="static/{name}"', html)
+        self.assertIn('"web/*.svg"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertTrue((web / "favicon-32.png").read_bytes().startswith(b"\x89PNG"))

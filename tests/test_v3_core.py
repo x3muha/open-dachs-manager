@@ -866,7 +866,7 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(service.calls, [("read", 50), ("read", 24)])
             self.assertEqual(app.store.audits(), [])
             with app.store.database() as db:
-                self.assertEqual(db.execute("SELECT COUNT(*) FROM api_requests").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM api_requests").fetchone()[0], 1)
 
             service.calls.clear()
             result = app.execute_api_set_value(principal, {
@@ -970,7 +970,7 @@ class CoreTests(unittest.TestCase):
                     "Cookie": f"open_dachs_session={token}",
                     "Content-Type": "application/json",
                 }
-                connection.request(method, "/dachs/api/settings/maintenance", body=body, headers=headers)
+                connection.request(method, "/dachs/api/settings/maintenance", body=body, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
                 response = connection.getresponse()
                 data = json.loads(response.read().decode("utf-8"))
                 connection.close()
@@ -1246,7 +1246,7 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_base_path("/dachs/../admin")
 
-        app = SimpleNamespace()
+        app = SimpleNamespace(serial_health=lambda: {"ok": False, "status": "stale"})
         server = DachsHTTPServer(("127.0.0.1", 0), app, base_path="/dachs")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -1836,12 +1836,14 @@ class CoreTests(unittest.TestCase):
         frames = [parse_frame(item) for item in fake.writes if item and item[0] == 0x02]
         self.assertEqual([frame.packet for frame in frames], [0, 1, 2, 3])
 
-    def test_session_discards_bad_crc_and_accepts_following_valid_frame(self):
+    def test_session_crc_failure_taints_link_without_accepting_following_frame(self):
         session = SerialSession(read_timeout=0.001)
         session._serial = NoisySerial()
-        result = session.read_block(20, packet=None, timeout=0.05)
-        self.assertTrue(result.ok)
-        self.assertEqual(result.response.crc_errors, 1)
+        with self.assertRaisesRegex(TransportError, "CRC"):
+            session.read_block(20, packet=None, timeout=0.05)
+        self.assertTrue(session.uncertain)
+        with self.assertRaises(TransportError):
+            session.read_block(22, packet=None, timeout=0.05)
 
     def test_encode_value_honours_explicit_addressable_legacy_block(self):
         pack = PackRepository()
@@ -1968,7 +1970,7 @@ class CoreTests(unittest.TestCase):
                 response_payload = bytes((0xFE, level))
                 response = Response(
                     b"",
-                    None,
+                    Frame("ack", 4, b"", positive=True),
                     Frame(
                         "data",
                         4,
@@ -2730,14 +2732,14 @@ class CoreTests(unittest.TestCase):
                 )
 
             statements = []
-            original_connect = store.connect
+            original_connect = store._history_connect
 
             def traced_connect():
                 db = original_connect()
                 db.set_trace_callback(statements.append)
                 return db
 
-            store.connect = traced_connect
+            store._history_connect = traced_connect
             first = HISTORY_SERIES[0]
             second = HISTORY_SERIES[1]
             original_json_loads = json.loads
@@ -2749,15 +2751,17 @@ class CoreTests(unittest.TestCase):
                     4,
                 )
 
-            self.assertEqual([row["value"] for row in result[first[0]]], [0.0, 1.0, 2.0, 3.0])
-            self.assertEqual([row["value"] for row in result[second[0]]], [0.1, 1.1, 2.1, 3.1])
+            self.assertEqual([row["value"] for row in result[first[0]]], [0.0, 3.0])
+            self.assertEqual([row["value"] for row in result[second[0]]], [0.1, 3.1])
             self.assertEqual(loads.call_count, 4)
             snapshot_seeks = [
                 statement for statement in statements
                 if "FROM history_samples" in statement
-                and "ORDER BY recorded_at LIMIT 1" in statement
+                and "ORDER BY recorded_at" in statement
             ]
-            self.assertEqual(len(snapshot_seeks), 4)
+            # One bounded timestamp-only size probe, then one exact snapshot fanout.
+            self.assertEqual(len(snapshot_seeks), 2)
+            self.assertTrue(any("OFFSET 4096" in query for query in snapshot_seeks))
 
     def test_history_persists_selected_poll_fields_as_one_snapshot_per_cycle(self):
         self.assertEqual(DEFAULT_FAST_MONITOR_BLOCKS, (22, 24, 26))
@@ -3102,7 +3106,7 @@ class CoreTests(unittest.TestCase):
             def request(cookie=None):
                 connection = http.client.HTTPConnection(*server.server_address, timeout=2)
                 headers = {"Cookie": f"open_dachs_session={cookie}"} if cookie else {}
-                connection.request("GET", path, headers=headers)
+                connection.request("GET", path, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
                 response = connection.getresponse()
                 payload = json.loads(response.read().decode("utf-8"))
                 connection.close()
@@ -3302,7 +3306,7 @@ class CoreTests(unittest.TestCase):
                 headers = {"Content-Type": "application/json"}
                 if token:
                     headers["Authorization"] = f"Bearer {token}"
-                connection.request(method, path, body=json.dumps(body or {}) if body is not None else None, headers=headers)
+                connection.request(method, path, body=json.dumps(body or {}) if body is not None else None, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
                 response = connection.getresponse()
                 payload = json.loads(response.read().decode("utf-8"))
                 connection.close()
@@ -3479,7 +3483,7 @@ class CoreTests(unittest.TestCase):
         def request(token=None):
             connection = http.client.HTTPConnection(*server.server_address, timeout=2)
             headers = {"Cookie": f"open_dachs_session={token}"} if token else {}
-            connection.request("DELETE", "/api/maintenance/reports/7", headers=headers)
+            connection.request("DELETE", "/api/maintenance/reports/7", headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
             response = connection.getresponse()
             body = json.loads(response.read().decode("utf-8"))
             connection.close()
@@ -3890,7 +3894,7 @@ class CoreTests(unittest.TestCase):
             connection.request(
                 "POST", "/api/maintenance/reports/7/complete-local-intermediate",
                 body=json.dumps({"protocol": {"fuel_type": "gas"}, "reason": "Lokal"}),
-                headers=headers,
+                headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} ,
             )
             response = connection.getresponse()
             body = json.loads(response.read().decode("utf-8"))

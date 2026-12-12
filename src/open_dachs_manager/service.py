@@ -18,6 +18,8 @@ from .auth import (
     AuthResult,
     auth_inputs_from_payloads,
     authenticate,
+    deauthenticate,
+    authenticated_session,
     read_auth_inputs,
 )
 from .mapping import PackRepository, WriteAllowlist
@@ -423,29 +425,10 @@ class DachsService:
         return authenticate(session, self.pack, level, pass4, self.timeout)
 
     def deauthenticate(self, session: SerialSession, pass4: str) -> None:
-        """Drop a previously granted MSR2 privilege level back to zero."""
-        password = str(pass4 or "").strip()
-        if len(password) != 4 or not password.isdigit():
-            raise ValueError("PW4 must contain exactly four digits")
-        response = session.request(
-            bytes([0x7E]) + password.encode("ascii") + bytes([0]),
-            packet=session.next_packet(),
-            timeout=self.timeout,
-        )
-        if response.ack is None or response.ack.positive is not True:
-            raise TransportError("MSR2 deauthentication did not receive a positive ACK")
-        payload = bytes(response.data.payload) if response.data is not None else b""
-        # Controller variants answer either with the granted level only or
-        # with the exact four password bytes echoed after it.  Accept only
-        # those two byte-exact forms; never include a possible credential echo
-        # in an exception or audit message.
-        expected_short = bytes([0xFE, 0x00])
-        expected_echo = expected_short + password.encode("ascii")
-        if payload not in (expected_short, expected_echo):
-            raise TransportError(
-                "MSR2 deauthentication returned an unexpected redacted response "
-                f"(length={len(payload)}, prefix={payload[:2].hex() or 'empty'})"
-            )
+        deauthenticate(session, pass4, self.timeout)
+
+    def authenticated_session(self, session, level: int, pass4: str | None = None):
+        return authenticated_session(self, session, level, pass4)
 
     def authentication_inputs(self, session: SerialSession) -> AuthInputs:
         return read_auth_inputs(session, self.pack, self.timeout)

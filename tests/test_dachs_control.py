@@ -239,7 +239,7 @@ class DachsControlTests(unittest.TestCase):
         self.assertEqual(result["desired_byte"], 0xBF)
         self.assertEqual(result["operation"], "manual-dachs-disable")
 
-    def test_on_blocks_active_fault_running_motor_unsafe_sensor_and_manual_mode(self):
+    def test_on_blocks_only_manual_mode_not_fault_motor_or_sensors(self):
         self.controller.service_code = 23
         self.controller.motor_status = 32
         self.controller.manual_mode = 1
@@ -249,9 +249,9 @@ class DachsControlTests(unittest.TestCase):
         self.assertIsNone(preview["request_token"])
         text = " ".join(preview["blockers"])
         self.assertIn("Hand-/Aktortest", text)
-        self.assertIn("SC 123", text)
-        self.assertIn("Motorstatus 32", text)
-        self.assertIn("Kühlwasser Motor", text)
+        self.assertNotIn("SC 123", text)
+        self.assertNotIn("Motorstatus", text)
+        self.assertNotIn("Kühlwasser Motor", text)
         self.assertEqual(self.controller.auth_calls, [])
         self.assertEqual(self.controller.write_count, 0)
 
@@ -451,7 +451,7 @@ class DachsControlHTTPTests(unittest.TestCase):
         if body is not None:
             encoded = json.dumps(body)
             headers["Content-Type"] = "application/json"
-        connection.request(method, path, body=encoded, headers=headers)
+        connection.request(method, path, body=encoded, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
         response = connection.getresponse()
         payload = json.loads(response.read().decode("utf-8"))
         status = response.status

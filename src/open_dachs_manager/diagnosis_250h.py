@@ -482,6 +482,8 @@ def build_250h_diagnosis(
     credited as covered data. They still advance the observed operating-hours
     range, so completed but incompletely observed intervals remain visible.
     """
+    # This flag covers motor-status backfill, not numerical sample coverage.
+    status_history_complete = history_complete is True
     clean = []
     for source in samples:
         at = _time(source.get("recorded_at"))
@@ -499,6 +501,7 @@ def build_250h_diagnosis(
         return {
             "schema": "open-dachs-manager-250h-diagnosis/v1",
             "available": False,
+            "status_history_complete": status_history_complete,
             "reason": "Zu wenige kohärente Historienpunkte",
             "source": "Lokale ODM-SQLite-Historie; keine MSR2-Diagnoseblöcke",
             "intervals": [],
@@ -644,6 +647,7 @@ def build_250h_diagnosis(
             "failed_start_reliable": False,
             "failed_start_reason": "Die gespeicherten ODM-Reihen enthalten keinen belegten Fehlstartzähler; Motorstatus 14 wird nicht als Fehlstart gezählt.",
             "protection_shutdowns": item["protection_shutdowns"],
+            "protection_shutdowns_complete": status_history_complete and not item["status_gap"],
             "protection_shutdown_events": item["protection_shutdown_events"],
             "metrics": metrics,
             "power_in_band_percent": (
@@ -674,6 +678,13 @@ def build_250h_diagnosis(
 
     latest = output[-1]
     notices = []
+    if not status_history_complete or any(item["status_gap"] for item in intervals.values()):
+        notices.append({
+            "category": "data",
+            "metric": "status_history",
+            "title": "Motorstatus-Historie unvollständig",
+            "text": "Störabschaltungen sind nur beobachtete Ereignisse; fehlende Einträge belegen keine störungsfreie Zeit. Nachtragung oder Datenlücken können weitere Ereignisse enthalten.",
+        })
     evaluable = latest["coverage_percent"] >= SUFFICIENT_COVERAGE * 100 and latest["covered_hours"] >= MIN_CURRENT_EVALUATION_HOURS
     if not evaluable:
         notices.append({
@@ -719,6 +730,7 @@ def build_250h_diagnosis(
     return {
         "schema": "open-dachs-manager-250h-diagnosis/v1",
         "available": True,
+        "status_history_complete": status_history_complete,
         "generated_at": datetime.now(UTC).isoformat(),
         "source": "Lokale ODM-SQLite-Historie; keine MSR2-Diagnoseblöcke und keine zusätzlichen Blockreads",
         "sampling": {"interval_hours": 250, "trusted_gap_minutes": MAX_TRUSTED_GAP_SECONDS // 60, "sufficient_coverage_percent": int(SUFFICIENT_COVERAGE * 100)},

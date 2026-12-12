@@ -74,11 +74,10 @@ Jede Vorschau liest Block 22/24, RAM `0x0ea1` und den Hand-/Aktortest
 `0x1b5a` zweimal in derselben exklusiven Serialworker-Sitzung. Das direkte
 Byte muss mit dem hohen Byte der Block-22-Lauffreigabe übereinstimmen; der
 gesamte Ausgangsbytewert, Servicecode, Motorstatus und Handbetrieb müssen über
-beide Lesungen stabil sein. Zum Einschalten sind zusätzlich Servicecode 0,
-Motorstatus 15/16 und dieselben konservativen Temperaturgrenzen wie bei der
-Entstörung erforderlich. Ausschalten ist als sicherheitsgerichtete reguläre
-Stoppanforderung auch bei laufendem Motor oder aktiver Störung zulässig. Ein
-aktiver Hand-/Aktortest sperrt jede tatsächlich nötige Änderung.
+beide Lesungen stabil sein. Wie die Ein/Aus-Taste am Gerät verlangt Einschalten
+keinen Stillstand, keinen Servicecode 0 und keine Temperaturgrenzen; ein aktiver
+Hand-/Aktortest sperrt jede tatsächlich nötige Änderung. Die Oberfläche verlangt
+eine Bestätigungs-Checkbox.
 
 Ein kurzlebiges benutzer- und aktionsgebundenes Einmaltoken bindet den gesamten
 Ausgangsbytewert. Nach Auth 3 wird der vollständige Zustand erneut geprüft. Nur
@@ -117,10 +116,9 @@ Eine Doppellesung, die insgesamt länger als zehn Sekunden dauert, gilt nicht
 mehr als frisch.
 
 Unter dem exklusiven Serialworker-Lock werden Block 22 und 24 zweimal direkt
-gelesen. Erforderlich sind ein unveränderter aktiver Servicecode, Motorstatus
-15 oder 16 und kohärente plausible Messwerte innerhalb der konservativen
-Stillstandsgrenzen: Kühlwasser höchstens 90 °C, Dachs-Eintritt 72 °C,
-Motorabgas 450 °C, Dachs-Abgas 170 °C und Kapsel 110 °C.
+gelesen. Erforderlich ist ein unveränderter aktiver Servicecode. Wie die
+Entstör-Taste am Gerät verlangt der Pfad weder Motorstillstand noch
+Temperaturgrenzen; Temperaturen werden nur informativ angezeigt.
 Noch vor Auth-Level 3 wird der persistente Einmal-Intent angelegt. Erst danach
 und nach exakt gewährtem Auth-Level 3 wird dieselbe vollständige Prüfung
 unmittelbar vor dem Write wiederholt. Zwischen ihrem Abschluss und dem
@@ -128,14 +126,10 @@ Telegramm darf höchstens eine Sekunde liegen. Jede Abweichung oder
 Fristüberschreitung führt fail-closed zur Abmeldung ohne Write; ein dann sicher
 nicht verwendeter Intent wird nur gemeinsam mit dem Pflichtaudit aufgelöst.
 
-Diese Temperaturwerte sind ein konservativer ODM-Wiederanlaufvertrag, aber
-keine nachgewiesene allgemeine Herstellerfreigabe für jede Installation.
-Darum ist der Entstörwrite standardmäßig gesperrt. Er wird erst angeboten,
-wenn die Politik für die konkrete Anlage fachlich geprüft und der Webdienst
-absichtlich mit
-`OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=1` beziehungsweise
-`--service-reset-temperature-policy-approved` gestartet wurde. Diese
-Freigabe ersetzt weder die frischen Messungen noch die übrigen Sperren.
+Eine Temperatur-/Wiederanlaufpolitik ist kein Freigabeschalter mehr: Auf Wunsch
+des Betreibers entspricht der Pfad der Entstör-Taste am Gerät. Verbindlich bleiben
+Adminrolle, Bestätigungs-Checkbox, frische Doppellesung, Einmaltoken, Auth 3,
+genau ein Write, Readback, Auth 0 und Audit.
 
 Der einzige zulässige Mutationsframe ist CPU 0, flüchtiges RAM `0x1c9e`,
 `03 1C 9E 01 01`; ausschließlich positives Transport-ACK plus bytegenaues
@@ -474,8 +468,8 @@ hat, nicht dass sie im Zielpostfach zugestellt wurde.
 
 ## Reifegrad
 
-Version 1.8.20 basiert auf dem ersten stabilen öffentlichen Stand und wird ohne
-Garantie bereitgestellt. Gerätevarianten und Packstände können abweichen.
+Version 1.9.0 wird ohne Garantie bereitgestellt; sie wurde an einer Referenzanlage
+praktisch erprobt, ist aber keine Sicherheitszertifizierung. Gerätevarianten und Packstände können abweichen.
 Leseergebnisse und Feldlagen am tatsächlichen Zielgerät verifizieren, bevor
 Schreibvorgänge freigegeben werden.
 
@@ -490,3 +484,17 @@ Serial-, Regler-, Auth- oder Protokolloperation aus.
 Der root-Helfer akzeptiert keine Argumente, URLs oder Webpfade, öffnet feste
 Dateien ohne Symlink-Folge, prüft alles erneut, sperrt global, sichert SQLite
 konsistent und rollt einen fehlgeschlagenen Symlinkwechsel atomar zurück.
+
+### Pilot6 (2026-12-08): Entstören und Ein/Aus nur noch mit Checkbox
+
+Auf ausdrücklichen Betreiberwunsch wurden die Temperatur-, Motorstatus- und Wiederanlaufsperren für
+`Entstören` und `Dachs Ein` entfernt (wie die Entstör-/Ein-Taste am Gerät). Es bleiben: Admin-Login,
+frische Doppellesung, Bestätigungs-Checkbox, Einmal-Token, Auth 3, ein Schreibvorgang, Readback und
+Auth-Abmeldung auf Level 0 samt Audit. Entstören verlangt weiterhin eine aktive Störung; Ein/Aus bleibt
+im Hand-/Aktortest gesperrt. Temperaturen werden nur noch informativ angezeigt.
+
+### Pilot7: optionales Diagnose-Logging
+
+`OPEN_DACHS_LOG_LEVEL` (`WARNING` Standard, `INFO`, `DEBUG`) steuert das Web-Logging im Journal. `INFO` protokolliert
+Wechsel des Serial-Gesundheitsstatus, langsame Requests (>1 s), HTTP-Fehler und Pausen im `/api/live`-Poll pro Client
+(IP/mobil-desktop/UA-Kurzhash). `DEBUG` protokolliert zusätzlich jeden Request. Keine Passwörter, Tokens, Bodies oder Query-Strings.

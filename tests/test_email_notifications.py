@@ -1315,8 +1315,8 @@ class EmailNotificationUITests(unittest.TestCase):
         self.assertIn("crypto.randomUUID()", app)
         self.assertIn('$("emailSmtpPassword").value = ""', app)
         self.assertIn(".email-notification-form", css)
-        self.assertIn('static/app.js?v=73', html)
-        self.assertIn('static/style.css?v=50', html)
+        self.assertIn('static/app.js?v=76', html)
+        self.assertIn('static/style.css?v=51', html)
 
 
 class EmailNotificationHTTPTests(unittest.TestCase):
@@ -1353,7 +1353,7 @@ class EmailNotificationHTTPTests(unittest.TestCase):
             if guard:
                 headers["X-Open-Dachs-Request"] = "1"
             body = json.dumps(payload)
-        connection.request(method, f"/dachs{path}", body=body, headers=headers)
+        connection.request(method, f"/dachs{path}", body=body, headers={"Origin": f"http://{connection.host}:{connection.port}", **(headers)} )
         response = connection.getresponse()
         raw = response.read()
         connection.close()
@@ -1396,10 +1396,10 @@ class EmailNotificationHTTPTests(unittest.TestCase):
                 "POST",
                 "/dachs/api/settings/email-notifications",
                 body=json.dumps(configured_settings()),
-                headers={
+                headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **({
                     "Content-Type": "application/json",
                     "X-Open-Dachs-Request": "1",
-                },
+                })} ,
             )
             response = connection.getresponse()
             response.read()

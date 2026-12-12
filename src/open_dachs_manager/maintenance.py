@@ -691,6 +691,8 @@ def report_pdf(report: dict, protocol: dict, completion: dict | None = None) -> 
     white = ParagraphStyle("ODMWhite", parent=normal, fontName="Helvetica-Bold", textColor=colors.white)
     center = ParagraphStyle("ODMCenter", parent=normal, alignment=TA_CENTER)
     right = ParagraphStyle("ODMRight", parent=normal, alignment=TA_RIGHT)
+    # Large figures need their own leading, otherwise the cell border clips them.
+    kpi = ParagraphStyle("ODMKpi", parent=center, fontName="Helvetica-Bold", fontSize=15, leading=19)
 
     def p(value: object, style=normal):
         return Paragraph(escape(_text(value)), style)
@@ -743,7 +745,7 @@ def report_pdf(report: dict, protocol: dict, completion: dict | None = None) -> 
     cards = Table([[styled_table([[p("ANLAGENSTAND", white), ""]] + left_data, [29*mm,61*mm], [("BACKGROUND",(0,0),(-1,0),palette["brand_dark"]), ("SPAN",(0,0),(-1,0))]), styled_table([[p("WARTUNGSAUFTRAG", white), ""]] + right_data, [29*mm,61*mm], [("BACKGROUND",(0,0),(-1,0),palette["brand_dark"]), ("SPAN",(0,0),(-1,0))])]], colWidths=[92*mm,92*mm], hAlign="LEFT")
     cards.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"TOP"), ("LEFTPADDING",(0,0),(-1,-1),0), ("RIGHTPADDING",(0,0),(-1,-1),3)]))
     story.extend([cards, Spacer(1, 5)])
-    states = [[p("ANLAGEN-SNAPSHOT", small), p("REGLER-PRÜFPUNKTE", small), p("ZUSATZARBEITEN", small), p("MESSFELDER", small)], [pm(f"<b><font size='15'>{captured}/{attempted}</font></b>", center), pm(f"<b><font size='15'>{len(checklist)}</font></b>", center), pm(f"<b><font size='15'>{len(SUPPLEMENTAL_WORK)}</font></b>", center), pm(f"<b><font size='15'>{len(MAINTENANCE_MEASUREMENTS)}</font></b>", center)]]
+    states = [[p("ANLAGEN-SNAPSHOT", small), p("REGLER-PRÜFPUNKTE", small), p("ZUSATZARBEITEN", small), p("MESSFELDER", small)], [pm(f"<b><font size='15'>{captured}/{attempted}</font></b>", kpi), pm(f"<b><font size='15'>{len(checklist)}</font></b>", kpi), pm(f"<b><font size='15'>{len(SUPPLEMENTAL_WORK)}</font></b>", kpi), pm(f"<b><font size='15'>{len(MAINTENANCE_MEASUREMENTS)}</font></b>", kpi)]]
     story.append(styled_table(states, [47*mm]*4, [("BACKGROUND",(0,0),(-1,-1),palette["soft"]), ("LINEABOVE",(0,0),(-1,0),2,palette["brand"]), ("ALIGN",(0,0),(-1,-1),"CENTER")]))
     story.append(Paragraph("Messwerte", heading))
     measurement_data = [[p("Messgröße", white), p("Vorher", white), p("Nachher", white), p("Änderung", white), p("Bewertung", white)]]

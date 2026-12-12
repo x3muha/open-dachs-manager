@@ -44,7 +44,7 @@ class HistoryUITests(unittest.TestCase):
         self.assertIn("state.chartZoomRange={start:", self.app)
         self.assertIn("redrawAllCharts();", self.app)
         self.assertIn("state.historyWindow = Number.isFinite(responseStart)", self.app)
-        self.assertIn("buildChartRunBands(batch.series?.drehzahl || [], state.historyWindow)", self.app)
+        self.assertIn("buildChartRunBands(motorStatus.segments || [], state.historyWindow)", self.app)
         self.assertIn("drawChartRunBands(ctx, colors, start, end", self.app)
         self.assertIn("historyAutoRefreshDue()", self.app)
         self.assertIn('if (request.mode !== "hours") return null;', self.app)
@@ -232,7 +232,7 @@ process.stdout.write(JSON.stringify(result));
         self.assertFalse(result["motorInvalid"])
         self.assertFalse(result["serviceInvalid"])
         self.assertFalse(result["serviceWithoutRawInvalid"])
-        self.assertTrue(result["sentinelInvalid"])
+        self.assertFalse(result["sentinelInvalid"])
         self.assertFalse(result["validTemperatureInvalid"])
         self.assertTrue(result["excessivePowerInvalid"])
         self.assertIn("35 (KEINE Stellmotorbewegung)", result["motorCard"])
@@ -241,115 +241,16 @@ process.stdout.write(JSON.stringify(result));
         self.assertIn("2026-08-21T14:19:29Z", result["serviceCard"])
         self.assertNotIn("wartet auf Messung", result["motorCard"])
         self.assertNotIn("wartet auf Messung", result["serviceCard"])
-        self.assertIn("wartet auf Messung", result["sentinelCard"])
+        self.assertNotIn("wartet auf Messung", result["sentinelCard"])
         self.assertIn("wartet auf Messung", result["missingCard"])
 
-    @unittest.skipUnless(shutil.which("node"), "Node.js ist für den JS-Regressionscheck nötig")
     def test_running_band_builder_keeps_gaps_and_transitions_deterministic(self):
-        script = """
-const vm = require('vm');
-const code = require('fs').readFileSync(process.argv[1], 'utf8');
-const dummy = () => ({});
-const sandbox = {
-  console, URLSearchParams, Intl, Date, Number, Math, JSON, Set, Map, WeakMap,
-  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
-  document: {
-    documentElement: {},
-    getElementById: dummy,
-    querySelector: () => ({content: ''}),
-    querySelectorAll: () => [],
-    addEventListener: () => {},
-  },
-  window: {devicePixelRatio: 1, matchMedia: () => ({matches: false}), addEventListener: () => {}},
-  getComputedStyle: () => ({getPropertyValue: () => ''}),
-};
-vm.createContext(sandbox);
-vm.runInContext(code, sandbox);
-const transition = vm.runInContext(`buildChartRunBands([
-  {recorded_at:'2026-08-19T10:00:00Z',value:0},
-  {recorded_at:'2026-08-19T10:01:00Z',value:1500},
-  {recorded_at:'2026-08-19T10:02:00Z',value:0}
-], {start:Date.parse('2026-08-19T10:00:00Z'),end:Date.parse('2026-08-19T10:03:00Z')})`, sandbox);
-const downsampled = vm.runInContext(`buildChartRunBands(Array.from(
-  {length:Math.floor((30 * 24 * 60) / 22) + 1},
-  (_, index) => ({recorded_at:new Date(Date.parse('2026-08-01T00:00:00Z') + index * 22 * 60000).toISOString(),value:0})
-), {
-  start:Date.parse('2026-08-01T00:00:00Z'),end:Date.parse('2026-08-31T00:00:00Z')
-})`, sandbox);
-const sparse = vm.runInContext(`buildChartRunBands([
-  {recorded_at:'2026-08-19T00:00:00Z',value:0},
-  {recorded_at:'2026-08-19T01:59:00Z',value:0}
-], {
-  start:Date.parse('2026-08-19T00:00:00Z'),end:Date.parse('2026-08-19T02:00:00Z')
-})`, sandbox);
-const real48HourGap = vm.runInContext(`(() => {
-  const before=Date.parse('2026-08-17T17:12:23.401181Z');
-  const after=Date.parse('2026-08-17T17:17:17.215677Z');
-  const bucket=(48 * 3600000) / 2000;
-  const point=(time) => ({recorded_at:new Date(time).toISOString(),value:0});
-  return buildChartRunBands([
-    point(before - 2 * bucket), point(before - bucket), point(before),
-    point(after), point(after + bucket),
-  ], {
-    start:Date.parse('2026-08-17T00:00:00Z'),end:Date.parse('2026-08-19T00:00:00Z')
-  });
-})()`, sandbox);
-const real30DayGap = vm.runInContext(`(() => {
-  const before=Date.parse('2026-08-11T13:15:47.830751Z');
-  const after=Date.parse('2026-08-11T14:13:11.505852Z');
-  const bucket=(30 * 24 * 3600000) / 2000;
-  const point=(time) => ({recorded_at:new Date(time).toISOString(),value:0});
-  return buildChartRunBands([
-    point(before - 2 * bucket), point(before - bucket), point(before),
-    point(after), point(after + bucket),
-  ], {
-    start:Date.parse('2026-08-01T00:00:00Z'),end:Date.parse('2026-08-31T00:00:00Z')
-  });
-})()`, sandbox);
-process.stdout.write(JSON.stringify({transition, downsampled, sparse, real48HourGap, real30DayGap}));
-"""
         completed = subprocess.run(
-            ["node", "-e", script, str(WEB_ROOT / "app.js")],
-            check=True,
-            text=True,
-            capture_output=True,
+            ["node", str(ROOT / "tests/running_bands_behavior.cjs")],
+            text=True, capture_output=True, timeout=30,
         )
-        result = json.loads(completed.stdout)
-        bands = result["transition"]
-        self.assertEqual([item["running"] for item in bands], [False, True, False])
-        self.assertEqual(
-            [(item["start"], item["end"]) for item in bands],
-            [
-                (1787133600000, 1787133660000),
-                (1787133660000, 1787133720000),
-                (1787133720000, 1787133780000),
-            ],
-        )
-        self.assertEqual(
-            result["downsampled"],
-            [{"start": 1785542400000, "end": 1788134400000, "running": False}],
-        )
-        self.assertEqual(len(result["sparse"]), 2)
-        self.assertLessEqual(result["sparse"][0]["end"] - result["sparse"][0]["start"], 60_000)
-        self.assertGreater(
-            result["sparse"][1]["start"] - result["sparse"][0]["end"],
-            60 * 60_000,
-        )
-        # Genuine production gaps must remain neutral even when the RPM before
-        # and after the outage is the same.  Normal neighbouring bucket points
-        # around each gap still merge into one band on either side.
-        self.assertEqual(len(result["real48HourGap"]), 2)
-        self.assertTrue(all(not item["running"] for item in result["real48HourGap"]))
-        self.assertGreater(
-            result["real48HourGap"][1]["start"] - result["real48HourGap"][0]["end"],
-            3 * 60_000,
-        )
-        self.assertEqual(len(result["real30DayGap"]), 2)
-        self.assertTrue(all(not item["running"] for item in result["real30DayGap"]))
-        self.assertGreater(
-            result["real30DayGap"][1]["start"] - result["real30DayGap"][0]["end"],
-            35 * 60_000,
-        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("PASS:", completed.stdout)
 
     def test_navigation_auth_roles_and_maintenance_pw4_match_the_ui_contract(self):
         nav = self.index[

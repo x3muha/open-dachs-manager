@@ -1,6 +1,6 @@
 # Open Dachs Manager – Bedienungsanleitung
 
-Stand: 25.11.2026 · Version V3 1.8.20
+Stand: 09.12.2026 · Version V3 1.9.0
 
 Diese Anleitung beschreibt den täglichen Betrieb der Weboberfläche, CLI und
 TUI. Installation und Migration stehen ausführlich in
@@ -119,10 +119,10 @@ regulären Stoppablauf an; der Knopf ist kein Not-Aus.
 
 Der Bestätigungsdialog liest Block 22/24 sowie die festen RAM-Adressen
 `0x0ea1` (Ein/Aus) und `0x1b5a` (Hand-/Aktortest) zweimal frisch über den
-Serialworker. Einschalten ist nur bei Motorstatus 15/16, Servicecode 0,
-inaktivem Handbetrieb und sicheren kohärenten Temperaturen möglich. Ausschalten
-bleibt auch während Lauf oder Störung als kontrollierte Stoppanforderung
-möglich, wird bei aktivem Hand-/Aktortest aber gesperrt. Eine Änderung erfolgt
+Serialworker. Wie am Gerät genügt eine Bestätigungs-Checkbox: Einschalten und
+Ausschalten sind unabhängig von Motorstatus, Störung und Temperaturen möglich
+(Aus ist eine kontrollierte Stoppanforderung); nur ein aktiver
+Hand-/Aktortest sperrt die Änderung. Eine Änderung erfolgt
 als byteerhaltendes Lesen-Ändern-Schreiben von Bit 6 in `0x0ea1` mit Auth 3,
 genau einem Schreibtelegramm, exaktem ACK/Echo, zweimaliger exakter Rücklesung,
 Auth-0-Cleanup, Einmaltoken und Prüfprotokoll ohne PW4. Der Zustand liegt im
@@ -131,13 +131,10 @@ flüchtigen RAM und wird nicht als dauerhaft über einen Reglerneustart zugesagt
 Entstörung und Einschalten niemals automatisch.
 
 Bei einer aktiven Störung erscheint für Administratoren daneben der Knopf
-`Entstören`, sofern die Temperatur-/Wiederanlaufpolitik für die konkrete
-Installation fachlich geprüft und vom Betreiber freigeschaltet wurde. Ohne
-diese ausdrückliche Freigabe bleibt der Vorgang sicher gesperrt. Der Dialog
+`Entstören`. Der Dialog
 führt zunächst nur eine frische doppelte Direktlesung von Block 22 und 24 aus
-und zeigt Servicecode, Motorstatus sowie die fünf geprüften Temperaturen.
-Freigegeben wird ausschließlich bei Motorstatus 15 oder 16 und innerhalb der
-angezeigten konservativen Grenzen. Nach dem Haken sendet ODM exakt die
+und zeigt Servicecode, Motorstatus sowie die fünf Temperaturen nur zur
+Information an. Freigegeben wird bei jeder aktiven Störung. Nach dem Haken sendet ODM exakt die
 bestätigte Vorschau; eine zwischenzeitlich andere Störung wird nicht still
 übernommen. Der Server liest den Zustand erneut und bindet zusätzlich
 Störungszähler und Zeitpunkt im Reglerlauf; selbst nach Auth 3 erfolgt
@@ -277,9 +274,11 @@ nicht.
 Temperatur-, Motor-/Generator-, Motorstatus- und Abgasdiagramm verwenden immer
 dieselbe Zeitachse. Ein mit der Maus gezogener Zoom wird deshalb auf alle vier Diagramme
 übertragen; `Zoom zurücksetzen` oder ein Doppelklick setzt alle gemeinsam
-zurück. Der Hintergrund ist leicht grün, wenn die gespeicherte Drehzahl größer
-null war, und leicht rot bei Drehzahl null. Größere Messlücken bleiben neutral,
-statt einen nicht belegten Betriebszustand vorzutäuschen.
+zurück. Der Hintergrund ist leicht grün bei bestätigtem Motorlauf (Block-24-
+Status 30–35). Maßgeblich ist die separate Statushistorie mit Statuswechseln,
+Lebenszeichen und Lückenmarkierungen, nicht der Abstand reduzierter Kurvenpunkte.
+Stillstand, andere Phasen und unbekannte Aufzeichnungslücken bleiben neutral.
+Fehlende ältere Statusdaten werden nicht aus Drehzahlwerten interpoliert.
 
 Die schmale Motorstatusleiste stammt aus dem ohnehin live gelesenen Block 24:
 Aus (15/16) ist weiß, Startvorbereitung (20) orange, Start und Anlasser (21–24)
@@ -335,7 +334,7 @@ Der daraus erzeugte Entwurf wird lokal gespeichert. Checkliste, zusätzliche
 lokale Arbeitsliste, Monteur, Messwerte und Bemerkungen lassen sich fortlaufend
 ergänzen. HTML-, dreiseitiger PDF-Bericht und JSON-Export stehen zur Verfügung.
 
-V3 1.8.20 wird standardmäßig im **Testmodus** ausgeliefert. Beim Abschluss verlangt
+V3 1.9.0 wird standardmäßig im **Testmodus** ausgeliefert. Beim Abschluss verlangt
 die Oberfläche die exakte Eingabe `DEMO ABSCHLIESSEN`. Danach wird der Bericht
 lokal validiert, unveränderlich archiviert und deutlich als Demo gekennzeichnet.
 Der Abschluss öffnet keine Serialworker-Sitzung, schreibt weder Block 100 noch
@@ -704,6 +703,24 @@ open-dachs list-keys --block 20
 open-dachs list-keys --search temperatur
 ```
 
+Jedes Kommando besitzt eine eigene Hilfe (`open-dachs <Kommando> --help`,
+z. B. `open-dachs read block --help`). Blocknummern über 255 werden überall
+abgelehnt, nie stillschweigend auf das niedrige Byte gekürzt.
+
+Exit-Codes:
+
+| Code | Bedeutung |
+|---:|---|
+| `0` | in Ordnung |
+| `1` | Laufzeit-, Geräte- oder Sicherheitsfehler (Worker nicht erreichbar, Auth nicht gewährt, Schreibschutz) |
+| `2` | ungültige Aufrufargumente oder Werte (z. B. Block 256, Auth-Level 0) |
+| `3` | der Regler antwortete, aber nicht fehlerfrei (Teilergebnis, z. B. ein Abschnitt von `status` fehlt) |
+| `130` | Abbruch mit Strg+C |
+
+Die PW4 sollte statt mit `--pass4` (in der Prozessliste sichtbar) über die
+Umgebungsvariable `OPEN_DACHS_PASS4` übergeben werden; `--pass4` hat Vorrang.
+Die PW4 wird nie ausgegeben, auch nicht in JSON-Audits.
+
 ## 5. Lesen
 
 Rohblock:
@@ -724,10 +741,50 @@ Link beobachten:
 
 ```bash
 open-dachs watch --count 10 --interval 0.5
+open-dachs watch --count 10 --json      # ein JSON-Objekt pro Zeile
 ```
 
 CRC- und Protokollfehler werden getrennt gezählt. Ungültige Frames werden
 verworfen.
+
+### Status (nur lesen)
+
+```bash
+open-dachs status
+open-dachs status --json
+open-dachs status --network      # zusätzlich Netzschutz-Livewerte CPU 1/2
+```
+
+Ein Aufruf liest in einer einzigen Worker-Sitzung: Servicecode mit Klartext
+(`SC 123 · …`, Block 22), Motorstatus und Kerntemperaturen (Block 24), den
+Dachs-Ein/Aus-Zustand (RAM 0x0ea1, Bit 6, gegengeprüft mit Block 22 und mit
+dem Hand-/Aktortest-Byte 0x1b5a) und den Laufzeitzähler 0x0f0e. Der Zähler
+zeigt aktive Laufzeit in Sekunden, keinen Uhrzeit-Countdown; die Rückmeldung
+ist bis 24 h nicht umgebrochen (`25:01:01`). Jeder Abschnitt schlägt einzeln
+und ohne alten Ersatzwert fehl (`available: false` mit Fehlertext); dann endet
+der Befehl mit Exit-Code `3`. `status` schreibt nie.
+
+### Netzschutz (nur lesen)
+
+```bash
+open-dachs network                        # Live-Werte Block 21, CPU 1 und 2
+open-dachs network --cpu 2 --blocks 16,21 --json
+```
+
+Erlaubt sind ausschließlich CPU 1/2 und die geprüften Blöcke 16, 20 und 21.
+Netzschutzparameter lassen sich über die CLI nicht ändern; das bleibt der
+Weboberfläche mit eigener Freigabe vorbehalten.
+
+### Fehlerkatalog (offline)
+
+```bash
+open-dachs faults --code 123 --detail
+open-dachs faults --search abgas --limit 10
+```
+
+Schlägt im mitgelieferten Servicecode-Katalog nach, ohne Serialzugriff.
+`--detail` zeigt zusätzlich Ursachen und Maßnahmen, soweit lokal hinterlegt.
+Exit-Code `3`, wenn nichts gefunden wurde.
 
 ## 6. Backups
 
@@ -746,6 +803,8 @@ open-dachs backup create \
   --all-blocks \
   --output open-dachs-full-backup.json
 ```
+
+`--json` gibt die Ergebniszusammenfassung maschinenlesbar aus.
 
 Backups enthalten Geräte- und Konfigurationsdaten und dürfen nicht ungeprüft
 veröffentlicht werden. Automatische Wartungsbackups liegen ausschließlich im
@@ -799,7 +858,14 @@ open-dachs write apply \
 ```
 
 `--write-enabled` allein reicht nicht: Auth-Level, ACK und bytegenaues
-Readback müssen ebenfalls erfolgreich sein.
+Readback müssen ebenfalls erfolgreich sein. `write plan` und `write set` ohne
+`--write-enabled` sind reine Dry-Runs und melden sich nie am Regler an. Das
+Audit wird immer als JSON ausgegeben.
+
+Nicht über die CLI abgebildet sind bewusst Dachs Ein/Aus, Entstörung
+(Servicecode quittieren), Zählerrücksetzung 0x0f0e und Netzschutzparameter:
+Diese Wege besitzen in der Weboberfläche eigene Vorschau-, Token-, Auth- und
+Audit-Schritte und werden dort bedient.
 
 ## 9. TUI
 
@@ -807,6 +873,7 @@ Nur lesen bzw. Änderungen vorbereiten:
 
 ```bash
 open-dachs tui --block 20 --all-blocks --dry-run
+open-dachs tui --start-view status       # beginnt mit der Statusansicht
 ```
 
 Schreibfähiger Start:
@@ -819,19 +886,40 @@ open-dachs tui \
   --write-enabled
 ```
 
-Tasten:
+Der Modus (`DRY-RUN` oder `WRITE`) steht dauerhaft in der Titelzeile. Ohne
+`--write-enabled` schreibt die TUI nie; mit `--dry-run` zusätzlich zu
+`--write-enabled` bleibt es ebenfalls beim Dry-Run.
+
+Tasten in der Blockansicht:
 
 | Taste | Funktion |
 |---|---|
 | Pfeil hoch/runter oder `k`/`j` | Feld wählen |
-| Pfeil links/rechts | Block wechseln |
-| `Enter` | Feld bearbeiten |
-| `F2` oder `s` | Dry-Run bzw. Speichern starten |
-| `r` | Block neu laden |
+| `PgUp`/`PgDn`, `Home`/`End` | 10 Felder springen, Anfang/Ende |
+| Pfeil links/rechts | Block wechseln (mit `--all-blocks`) |
+| `g` | Blocknummer eingeben (0..255, nur zugeordnete Blöcke) |
+| `/` | nach Schlüssel oder Bezeichnung filtern (leer = Filter aus) |
+| `Enter` | Feld bearbeiten, `Esc` bricht die Eingabe ab |
+| `F2` oder `s` | Dry-Run bzw. Live-Schreiben |
+| `r` | Block neu lesen |
+| `i` | Statusansicht (wie `open-dachs status`) |
+| `n` | Netzschutz CPU 1/2, Blöcke 16/20/21, jeweils nächstes Ziel |
+| `a` | Audit der letzten Schreib-/Dry-Run-Aktion als JSON |
+| `?` oder `F1` | Tastenhilfe |
 | `q`, `Esc`, `F10` | beenden |
 
-Die TUI hält die Queue nicht während der gesamten Bedienzeit. Laden und
-Speichern sind jeweils eigene kurze Sitzungen.
+Sicherheitsabfragen: Ein Live-Write (`WRITE`-Modus) fragt vor Authentifizierung
+und Schreiben mit Block und Feldliste ausdrücklich nach; nur `j`/`y` bestätigt.
+Wer beenden, neu lesen oder den Block wechseln will, während vorgemerkte
+Änderungen existieren, wird gefragt, ob sie verworfen werden sollen. Status-,
+Netzschutz-, Audit- und Hilfeansicht sind schreibgeschützt; dort kehrt `q`
+oder `Esc` zur Blockansicht zurück, `r` liest neu, `n` schaltet im
+Netzschutz auf das nächste Ziel.
+
+Unter 40×8 Zeichen zeigt die TUI nur einen Größenhinweis (`q` beendet); beim
+Verändern der Terminalgröße wird neu gezeichnet. Die TUI hält die Queue nicht
+während der gesamten Bedienzeit. Laden und Speichern sind jeweils eigene
+kurze Sitzungen.
 
 ## 10. Updates und Datensicherung
 

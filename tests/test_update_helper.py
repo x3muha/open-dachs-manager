@@ -155,7 +155,7 @@ class HelperFilesystemTests(unittest.TestCase):
             current=candidate if phase in {"switched","starting","verifying"} else previous
             with self.subTest(phase=phase), \
                  mock.patch.object(helper,"current_release",return_value=current), \
-                 mock.patch.object(helper,"start_services"), \
+                 mock.patch.object(helper,"start_services"), mock.patch.object(helper,"worker_control"), \
                  mock.patch.object(helper,"health"), \
                  mock.patch.object(helper,"installed_version",return_value="1.8.17"), \
                  mock.patch.object(helper,"transition",side_effect=lambda e,p,ph,**kw:(e.update(kw),e.update(phase=ph),transitions.append(ph))):
@@ -228,7 +228,7 @@ class HelperFilesystemTests(unittest.TestCase):
 
     def test_rollback_failure_never_claims_rolled_back(self):
         evidence={}; transitions=[]; original=helper.Failure("original")
-        with mock.patch.object(helper,"switch_link",side_effect=helper.Failure("rollback-switch")), \
+        with mock.patch.object(helper,"stop_for_rollback"), mock.patch.object(helper,"switch_link",side_effect=helper.Failure("rollback-switch")), \
              mock.patch.object(helper,"transition",side_effect=lambda e,p,ph,**kw:(e.update(kw),e.update(phase=ph),transitions.append(dict(e)))):
             self.assertFalse(helper.rollback(evidence,Path("/e"),Path("/previous"),original))
         self.assertEqual(evidence["status"],"recovery-required")

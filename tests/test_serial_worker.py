@@ -38,7 +38,7 @@ class FakePhysicalSession:
 
     def request(self, payload, packet, timeout=0.9, cpu=0):
         self.operations.append(("request", bytes(payload), packet, int(cpu)))
-        return self._response(packet, b"\xFE\x05")
+        return self._response(packet, b"\xFE\x00" if payload[-1:] == b"\x00" else b"\xFE\x05")
 
     def sync(self, packet=0, timeout=0.9, cpu=0):
         self.operations.append(("sync", packet, int(cpu)))

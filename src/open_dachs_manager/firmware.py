@@ -56,7 +56,9 @@ def _run_decompressor(packed: bytes, expected_size: int) -> bytes:
         except FileNotFoundError as exc:
             raise RuntimeError("Systemwerkzeug 'uncompress' ist nicht installiert") from exc
 
-        assert process.stdout is not None
+        if process.stdout is None:
+            _stop_process(process)
+            raise RuntimeError("MUC-Dekompressor hat keine lesbare Ausgabe-Pipe")
         deadline = time.monotonic() + MUC_DECOMPRESS_TIMEOUT_SECONDS
         output = bytearray()
         selector = selectors.DefaultSelector()

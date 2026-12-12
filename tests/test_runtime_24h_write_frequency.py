@@ -276,7 +276,7 @@ class RuntimeCounterHTTPTests(unittest.TestCase):
         if body is not None:
             encoded = json.dumps(body)
             headers["Content-Type"] = "application/json"
-        connection.request(method, path, body=encoded, headers=headers)
+        connection.request(method, path, body=encoded, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
         response_ = connection.getresponse()
         result = json.loads(response_.read().decode("utf-8"))
         status = response_.status

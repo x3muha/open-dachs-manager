@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.1.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,11 +8,11 @@ dynamic = ["version"]
 description = "Lokaler serieller Web-, CLI- und TUI-Manager für Dachs-MSR2-Systeme"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {file = "LICENSE"}
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["pyserial>=3.5", "reportlab>=4.2"]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
@@ -39,7 +39,7 @@ where = ["src"]
 version = {attr = "open_dachs_manager.__version__"}
 
 [tool.setuptools.package-data]
-open_dachs_manager = ["data/*.json", "data/*.properties", "data/*.pem", "web/*.html", "web/*.css", "web/*.js", "web/*.png", "web/*.txt"]
+open_dachs_manager = ["data/*.json", "data/*.properties", "data/*.pem", "web/*.html", "web/*.css", "web/*.js", "web/*.png", "web/*.svg", "web/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

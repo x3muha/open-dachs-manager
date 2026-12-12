@@ -489,6 +489,10 @@ class RuntimeAutoResetTests(AppTestCase):
         self.set_counter(20005)
 
     def set_counter(self, value):
+        self.app.live_values[(24, MOTOR_STATUS_KEY)] = {
+            "block": 24, "key": MOTOR_STATUS_KEY, "raw": 31,
+            "recorded_at": self.clock.now.isoformat(),
+        }
         self.controller.counter = value
         self.app.runtime_24h = {
             **self.app.runtime_24h, "available": True, "counter_seconds": value,
@@ -667,8 +671,8 @@ class HttpAdminOnlyTests(unittest.TestCase):
             def call(method, path, token, payload=None):
                 connection = http.client.HTTPConnection(*server.server_address, timeout=5)
                 body = json.dumps(payload) if payload is not None else None
-                connection.request(method, "/dachs" + path, body=body, headers={
-                    "Cookie": f"open_dachs_session={token}", "Content-Type": "application/json"})
+                connection.request(method, "/dachs" + path, body=body, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **({
+                    "Cookie": f"open_dachs_session={token}", "Content-Type": "application/json"})} )
                 reply = connection.getresponse()
                 data = json.loads(reply.read().decode("utf-8") or "{}")
                 connection.close()
@@ -806,7 +810,7 @@ class RealRuntimeDisplayTests(unittest.TestCase):
                 ])
                 connection = http.client.HTTPConnection(*server.server_address, timeout=5)
                 connection.request("GET", "/api/history-batch?hours=1&series=" + quote(series),
-                                   headers={"Cookie": f"open_dachs_session={guest}"})
+                                   headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **({"Cookie": f"open_dachs_session={guest}"})} )
                 reply = connection.getresponse()
                 body = json.loads(reply.read().decode("utf-8"))
                 connection.close()

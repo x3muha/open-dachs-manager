@@ -337,17 +337,6 @@ if [[ ! -f "$ODM_DATA_DIR/maintenance_settings.json" && -f "$ODM_CONFIG_FILE" ]]
   esac
 fi
 
-# Manual service-code reset remains fail-closed on new installations. Preserve
-# only an explicit prior installation-specific approval when upgrading; the
-# installer must not silently enable it or discard an operator's reviewed gate.
-ODM_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=0
-if [[ -f "$ODM_CONFIG_FILE" ]]; then
-  ODM_EXISTING_SERVICE_RESET_POLICY="$(sed -n 's/^OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=//p' "$ODM_CONFIG_FILE" | tail -n 1)"
-  case "${ODM_EXISTING_SERVICE_RESET_POLICY,,}" in
-    1|true|yes|on) ODM_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=1 ;;
-  esac
-fi
-
 # Private SMTP targets are blocked in the web application unless root pins an
 # exact comma-separated host:port allowlist here. Preserve only a syntactically
 # bounded existing value; the web UI cannot create or modify this variable.
@@ -387,8 +376,6 @@ fi
   printf 'OPEN_DACHS_WEB_INTERVAL=0.75\n'
   printf 'OPEN_DACHS_HISTORY_INTERVAL=0\n'
   printf 'OPEN_DACHS_MAINTENANCE_LIVE_WRITES=%s\n' "$ODM_MAINTENANCE_LIVE_WRITES"
-  printf 'OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED=%s\n' \
-    "$ODM_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED"
   printf 'OPEN_DACHS_SMTP_PRIVATE_ALLOWLIST=%s\n' "$ODM_SMTP_PRIVATE_ALLOWLIST"
   printf 'OPEN_DACHS_SMTP_PLAIN_ALLOWLIST=%s\n' "$ODM_SMTP_PLAIN_ALLOWLIST"
 } >"$ODM_CONFIG_TEMP"

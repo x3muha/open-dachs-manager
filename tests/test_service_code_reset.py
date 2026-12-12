@@ -184,7 +184,6 @@ class ServiceResetTests(unittest.TestCase):
         self.app = DachsWebApp(
             data_dir=self.temporary.name,
             interval=60,
-            service_reset_temperature_policy_approved=True,
         )
         self.controller = ResetController()
         self.app.service = self.controller
@@ -211,7 +210,6 @@ class ServiceResetTests(unittest.TestCase):
         self.assertEqual(
             preview["fault_event"], {"count": 7, "runtime_seconds": 12345}
         )
-        self.assertTrue(preview["temperature_policy_approved"])
         self.assertEqual(preview["motor_status"], 16)
         self.assertEqual(preview["validated_samples"], 2)
         self.assertTrue(preview["request_token"])
@@ -219,38 +217,18 @@ class ServiceResetTests(unittest.TestCase):
         self.assertEqual(self.controller.auth_calls, [])
         self.assertEqual(self.controller.requests, [])
 
-    def test_temperature_policy_is_fail_closed_until_explicitly_approved(self):
+    def test_reset_needs_no_temperature_or_restart_policy_approval(self):
         with tempfile.TemporaryDirectory() as directory:
             app = DachsWebApp(data_dir=directory, interval=60)
             controller = ResetController()
             app.service = controller
             app.serial_enabled = True
             preview = app.service_reset_preview("admin")
-        self.assertFalse(preview["temperature_policy_approved"])
-        self.assertFalse(preview["eligible"])
-        self.assertIsNone(preview["request_token"])
-        self.assertTrue(
-            any("fachlich freigegeben" in item for item in preview["blockers"])
-        )
+        self.assertTrue(preview["eligible"])
+        self.assertIsNotNone(preview["request_token"])
+        self.assertEqual(preview["blockers"], [])
         self.assertEqual(controller.auth_calls, [])
         self.assertEqual(controller.requests, [])
-
-    def test_temperature_policy_process_option_is_explicit_opt_in(self):
-        variable = "OPEN_DACHS_SERVICE_RESET_TEMPERATURE_POLICY_APPROVED"
-        with patch.dict(os.environ, {variable: "0"}):
-            self.assertFalse(
-                build_parser().parse_args([]).service_reset_temperature_policy_approved
-            )
-        with patch.dict(os.environ, {variable: "1"}):
-            self.assertTrue(
-                build_parser().parse_args([]).service_reset_temperature_policy_approved
-            )
-        with patch.dict(os.environ, {variable: "0"}):
-            self.assertTrue(
-                build_parser().parse_args([
-                    "--service-reset-temperature-policy-approved"
-                ]).service_reset_temperature_policy_approved
-            )
 
     def test_direct_tty_mode_is_rejected_before_opening_a_session(self):
         self.controller.serial_socket = ""
@@ -338,11 +316,10 @@ class ServiceResetTests(unittest.TestCase):
         key = "Hka_Mw1.Temp.sbMotor"
         self.controller.temperature_sequences[key] = [-0.5, 0.5]
         preview = self.preview()
-        self.assertFalse(preview["eligible"])
-        self.assertIsNone(preview["request_token"])
-        self.assertTrue(any("-0.5/0.5" in item for item in preview["blockers"]))
+        # Temperaturen sind nur noch informativ (wie die Entstör-Taste am Gerät).
+        self.assertTrue(preview["eligible"])
+        self.assertIsNotNone(preview["request_token"])
         self.assertEqual(self.controller.auth_calls, [])
-        self.assertEqual(self.controller.requests, [])
 
     def test_non_finite_temperature_blocks_before_token_auth_or_write(self):
         key = "Hka_Mw1.Temp.sbMotor"
@@ -427,28 +404,27 @@ class ServiceResetTests(unittest.TestCase):
         self.assertEqual(self.controller.requests, [])
         self.assertEqual(self.controller.deauth_calls, [])
 
-    def test_running_motor_and_unsafe_temperature_block_before_auth(self):
-        for mutate, expected in (
-            (lambda: setattr(self.controller, "motor_status", 31), "Motorstatus 31"),
-            (lambda: self.controller.temperatures.__setitem__("Hka_Mw1.Temp.sAbgasHKA", 171.0), "Dachs-Abgas"),
+    def test_running_motor_and_hot_temperature_do_not_block_reset(self):
+        for mutate in (
+            lambda: setattr(self.controller, "motor_status", 31),
+            lambda: self.controller.temperatures.__setitem__("Hka_Mw1.Temp.sAbgasHKA", 171.0),
         ):
-            with self.subTest(expected=expected):
+            with self.subTest():
                 self.controller = ResetController()
                 self.app.service = self.controller
+                self.app._service_reset_last_attempt = None
                 request_token = self.preview()["request_token"]
                 mutate()
-                with self.assertRaises(APIRequestConflictError) as caught:
-                    self.reset(request_token)
-                self.assertIn(expected, str(caught.exception))
-                self.assertEqual(self.controller.auth_calls, [])
-                self.assertEqual(self.controller.requests, [])
+                result = self.reset(request_token)
+                self.assertTrue(result["ok"])
+                self.assertEqual(self.controller.write_count, 1)
 
     def test_stale_preview_is_never_used_for_post(self):
         preview = self.preview()
         self.assertTrue(preview["eligible"])
-        # Cached UI state remains safe, but the direct POST re-read sees that
-        # the motor has started and therefore cannot authenticate or write.
-        self.controller.motor_status = 31
+        # Ein neues Störereignis macht die Vorschau ungültig; der Motorstatus nicht mehr.
+        self.controller.fault_runtime_seconds = getattr(self.controller, "fault_runtime_seconds", 12345) + 5
+        self.controller.fault_count += 1
         with self.assertRaises(APIRequestConflictError):
             self.reset(preview["request_token"])
         self.assertEqual(self.controller.auth_calls, [])
@@ -558,7 +534,7 @@ class ServiceResetTests(unittest.TestCase):
 
         def begin_then_start_motor(*args, **kwargs):
             original_begin(*args, **kwargs)
-            self.controller.motor_status = 31
+            self.controller.fault_count += 1
 
         with patch.object(
             self.app.store,
@@ -567,7 +543,7 @@ class ServiceResetTests(unittest.TestCase):
         ):
             result = self.reset()
         self.assertFalse(result["ok"])
-        self.assertIn("Motorstatus 31", result["error"])
+        self.assertIn("Störereignis änderte sich", result["error"])
         self.assertEqual(self.controller.write_count, 0)
         self.assertTrue(result["write_intent_resolved"])
         self.assertEqual(result["write_intent_resolution"], "aborted-before-write")
@@ -722,14 +698,12 @@ class ServiceResetTests(unittest.TestCase):
         self.assertEqual(self.controller.requests, [])
         assert_secret_redacted(self, result)
 
-    def test_motor_change_after_auth_blocks_the_write_and_still_deauthenticates(self):
+    def test_motor_change_after_auth_does_not_block_the_write(self):
+        # Motorstatus blockiert das Entstören nicht mehr (wie am Gerät).
         self.controller.motor_after_auth = 31
         result = self.reset()
-        self.assertFalse(result["ok"])
-        self.assertTrue(result["conflict"])
-        self.assertEqual(result["prewrite_preconditions"]["motor_status"], 31)
-        self.assertEqual(self.controller.write_count, 0)
-        self.assertEqual(self.controller.requests, [])
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.controller.write_count, 1)
         self.assertEqual(self.controller.deauth_calls, ["4567"])
         self.assertTrue(result["deauthenticated"])
 
@@ -802,7 +776,6 @@ class ServiceResetTests(unittest.TestCase):
         restarted = DachsWebApp(
             data_dir=self.temporary.name,
             interval=60,
-            service_reset_temperature_policy_approved=True,
         )
         restarted_controller = ResetController()
         restarted.service = restarted_controller
@@ -877,7 +850,6 @@ class ServiceResetHTTPTests(unittest.TestCase):
         self.app = DachsWebApp(
             data_dir=self.temporary.name,
             interval=60,
-            service_reset_temperature_policy_approved=True,
         )
         self.controller = ResetController()
         self.app.service = self.controller
@@ -902,7 +874,7 @@ class ServiceResetHTTPTests(unittest.TestCase):
         if body is not None:
             encoded = json.dumps(body)
             headers["Content-Type"] = "application/json"
-        connection.request(method, path, body=encoded, headers=headers)
+        connection.request(method, path, body=encoded, headers={"Origin": f"http://{connection.host}:{connection.port}", "X-Open-Dachs-Request": "1", **(headers)} )
         response = connection.getresponse()
         payload = json.loads(response.read().decode("utf-8"))
         status = response.status
@@ -952,7 +924,7 @@ class ServiceResetHTTPTests(unittest.TestCase):
         self.assertEqual(self.controller.write_count, 1)
 
     def test_prewrite_state_conflict_returns_409_without_write(self):
-        self.controller.motor_after_auth = 31
+        self.controller.fault_runtime_after_auth = 12346
         _, preview = self.request("GET", "/dachs/api/service-reset/preview", self.admin)
         status, result = self.request(
             "POST", "/dachs/api/service-reset", self.admin,
@@ -1025,7 +997,7 @@ class ServiceResetUITests(unittest.TestCase):
         self.assertIn("persistente Neustartschutz blieb offen", submit)
         self.assertIn("Nicht wiederholen; Audit und Reglerzustand prüfen", submit)
         self.assertIn("NEUSTARTSCHUTZ OFFEN · KEIN RETRY", app)
-        self.assertIn("fachlich freigegebene Temperatur-/Wiederanlaufpolitik", index)
+        self.assertIn("Entstör-Taste am Gerät", index)
         self.assertIn(
             'state.user?.role !== "admin" || state.serviceReset.busy', app
         )

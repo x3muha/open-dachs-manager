@@ -37,7 +37,7 @@ MANIFEST_SCHEMA = "open-dachs-release/v1"
 SETTINGS_SCHEMA = "open-dachs-update-settings/v1"
 STATE_SCHEMA = "open-dachs-update-state/v1"
 REQUEST_SCHEMA = "open-dachs-update-request/v1"
-HELPER_VERSION = "1.0.0"
+HELPER_VERSION = "1.1.0"
 UPDATE_DB_SCHEMA = 1
 DEPENDENCY_FINGERPRINT = hashlib.sha256(b"pyserial>=3.5\nreportlab>=4.2\n").hexdigest()
 TAG_RE = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
@@ -365,6 +365,11 @@ class UpdateManager:
 
     def check(self, *, force: bool = False) -> dict:
         with self.lock:
+            # Private maintenance builds are not signed stable-channel releases.
+            # Preserve their identity; returning to stable needs operator maintenance.
+            if not TAG_RE.fullmatch("v" + self.current_version):
+                self.state.update({"available": None, "error": "Private build: stable updates paused; operator maintenance required"})
+                return self.public_status()
             try:
                 status, body, new_etag, _ = self.fetcher(GITHUB_API, limit=MAX_API_BYTES, etag=None if force else self.state.get("etag")); now = self.now()
                 if status == 304:
@@ -421,22 +426,34 @@ class UpdateManager:
             self.preview = {**binding, "token_hash": hashlib.sha256(token.encode()).hexdigest(), "expires": expires}
             return {"preview_token": token, "expires_at": dt.datetime.fromtimestamp(expires, dt.timezone.utc).isoformat(), "confirmation": f"OPEN DACHS {available['version']} AKTUALISIEREN", "release": {key: available[key] for key in ("version", "tag", "published_at", "release_notes", "wheel_sha256")}}
 
+    def clear_preview(self, *, session_nonce: str) -> None:
+        """Logout invalidates only the preview belonging to that session."""
+        with self.lock:
+            if self.preview and self.preview["session_nonce"] == session_nonce:
+                self.preview = None
+
     def apply(self, username: str, payload: dict, *, local_access: bool, session_nonce: str, auth_epoch: int) -> dict:
         self._assert_real_admin(local_access)
         if set(payload) != {"preview_token", "confirmation", "request_id"}: raise UpdateError("strict update apply payload required")
         request_id = str(payload["request_id"])
         if not re.fullmatch(r"[a-f0-9]{32}", request_id): raise UpdateError("invalid request id")
         with self.lock:
-            preview, self.preview = self.preview, None; available = self.state.get("available")
+            preview = self.preview; available = self.state.get("available")
+            # A foreign session cannot consume another administrator's token.
+            if preview and preview["session_nonce"] == session_nonce:
+                self.preview = None
             token_hash = hashlib.sha256(str(payload["preview_token"]).encode()).hexdigest()
             if not preview or time.time() > preview["expires"] or not hmac.compare_digest(preview["token_hash"], token_hash): raise UpdateError("preview token invalid or expired")
             if preview["username"] != username or not available or preview["version"] != available["version"] or preview["manifest_sha256"] != available["manifest_sha256"] or preview["wheel_sha256"] != available["wheel_sha256"]: raise UpdateError("preview binding mismatch")
             if preview["session_nonce"] != session_nonce or preview["auth_epoch"] != int(auth_epoch): raise UpdateError("preview session binding mismatch")
             if payload["confirmation"] != f"OPEN DACHS {available['version']} AKTUALISIEREN": raise UpdateError("confirmation mismatch")
+            self.preview = None
             return self._stage(request_id, username, available, automatic=False)
 
     def _automatic_tick(self) -> None:
         with self.lock:
+            if not TAG_RE.fullmatch("v" + self.current_version):
+                return
             available = self.state.get("available")
             if not self.settings["automatic"] or not available or not available.get("compatible") or not available.get("auto_eligible"): return
             if available["version"] in set(self.state.get("attempted_versions") or []): return

@@ -30,7 +30,7 @@ class LevelFiveService:
     @contextmanager
     def session(self):
         self.session_entries += 1
-        yield object()
+        yield SimpleNamespace()
 
     def authenticate(self, _session, level, _pass4=None):
         self.auth_levels.append(level)

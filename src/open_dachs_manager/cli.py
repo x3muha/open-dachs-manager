@@ -11,11 +11,22 @@ import sys
 import time
 
 from . import __version__
-from .auth import validate_auth_level
+from contextlib import ExitStack
+
+from .auth import validate_auth_level, authenticated_session
+from .cli_status import (
+    collect_status,
+    fault_catalog,
+    format_fault_catalog,
+    format_network,
+    format_status,
+    read_network_targets,
+)
 from .mapping import PackRepository, WriteAllowlist, default_allowlist_path, is_reserved_key
+from .network_protection import NETWORK_PROTECTION_BLOCKS, NETWORK_PROTECTION_CPUS
 from .serial_worker import DEFAULT_SERIAL_WORKER_SOCKET, SerialWorkerSession
 from .service import DachsService, validate_generic_write_payload, write_json_atomic
-from .transport import TransportError, serial, validate_block
+from .transport import ProtocolError, TransportError, serial, validate_block
 
 
 def _blocks(value: str) -> list[int]:
@@ -41,10 +52,34 @@ def _checked_blocks(value: str) -> list[int]:
     return [validate_block(block) for block in _blocks(value)]
 
 
+PASS4_ENV = "OPEN_DACHS_PASS4"
+EXIT_OK = 0
+EXIT_ERROR = 1  # runtime, device or safety refusal
+EXIT_USAGE = 2  # invalid arguments or values
+EXIT_DEVICE_NOT_OK = 3  # the controller answered, but not with a clean result
+
+_EPILOG = """\
+Exit-Codes: 0 = ok, 1 = Laufzeit-/Geräte-/Sicherheitsfehler, 2 = ungültige
+Aufrufargumente, 3 = Regler antwortete, aber nicht fehlerfrei, 130 = Abbruch.
+Die PW4 lässt sich statt per --pass4 (sichtbar in der Prozessliste) auch über
+die Umgebungsvariable OPEN_DACHS_PASS4 übergeben."""
+
+
+def _csv_ints(value: str, allowed: tuple[int, ...], label: str) -> list[int]:
+    """Parse a comma list of ints restricted to a reviewed set."""
+    items = _blocks(value)
+    for item in items:
+        if item not in allowed:
+            raise ValueError(f"{label} {item} ungültig; erlaubt: {', '.join(str(a) for a in allowed)}")
+    return items
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="open-dachs",
         description="Open Dachs Manager for serial MSR2 communication",
+        epilog=_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--port", default="/dev/ttyUSB0")
@@ -77,9 +112,29 @@ def build_parser() -> argparse.ArgumentParser:
     keys.add_argument("--show-reserved", action="store_true")
     keys.add_argument("--json", action="store_true")
 
-    watch = commands.add_parser("watch", help="monitor the MSR2 link")
+    watch = commands.add_parser("watch", help="MSR2-Verbindung beobachten (Link-Test)")
     watch.add_argument("--count", type=int, default=10)
     watch.add_argument("--interval", type=float, default=0.5)
+    watch.add_argument("--json", action="store_true", help="ein JSON-Objekt pro Zeile")
+
+    status = commands.add_parser(
+        "status",
+        help="lesender Status: Servicecode mit Klartext, Motorstatus, Dachs Ein/Aus, Laufzeitzähler",
+    )
+    status.add_argument("--network", action="store_true", help="zusätzlich Netzschutz-Livewerte lesen (CPU 1/2, Block 21)")
+    status.add_argument("--json", action="store_true")
+
+    network = commands.add_parser("network", help="Netzschutz-Blöcke 16/20/21 von CPU 1/2 lesen (nur lesen)")
+    network.add_argument("--cpu", default="1,2", help="Überwachungs-CPU-Liste, Standard 1,2")
+    network.add_argument("--blocks", default="21", help="Blockliste aus 16,20,21, Standard 21")
+    network.add_argument("--json", action="store_true")
+
+    faults = commands.add_parser("faults", help="Servicecode-/Fehlerkatalog nachschlagen (offline, ohne Seriellzugriff)")
+    faults.add_argument("--code", type=int, help="genauer Servicecode, z. B. 123")
+    faults.add_argument("--search", default="", help="Freitext in Code, Titel, Ursache oder Maßnahme")
+    faults.add_argument("--limit", type=int, default=25, help="maximale Trefferzahl 1..500")
+    faults.add_argument("--detail", action="store_true", help="zusätzlich Ursachen und Maßnahmen ausgeben")
+    faults.add_argument("--json", action="store_true")
 
     read = commands.add_parser("read", help="read raw or decoded values")
     read_commands = read.add_subparsers(dest="read_command", required=True)
@@ -103,6 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--all-blocks", action="store_true")
     create.add_argument("--output", default="open_dachs_backup.json")
     create.add_argument("--no-decode", action="store_true")
+    create.add_argument("--json", action="store_true", help="Ergebnis als JSON ausgeben")
 
     write = commands.add_parser("write", help="plan or apply a mapped field change")
     write_commands = write.add_subparsers(dest="write_command", required=True)
@@ -138,6 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     tui.add_argument("--dry-run", action="store_true", help="stage edits without writing; default unless --write-enabled is used")
     tui.add_argument("--allowlist", default=str(default_allowlist_path()))
     tui.add_argument("--show-reserved", action="store_true")
+    tui.add_argument("--start-view", choices=("block", "status"), default="block", help="erste Ansicht der TUI")
 
     return parser
 
@@ -172,6 +229,8 @@ def _print_block(result, as_json: bool = False) -> None:
 
 
 def _run(args) -> int:
+    if hasattr(args, "pass4"):
+        args.pass4 = args.pass4 or os.environ.get(PASS4_ENV, "")
     if args.command == "doctor":
         pack = PackRepository(args.pack_file or None, args.pack_rev)
         blocks = pack.blocks()
@@ -217,7 +276,7 @@ def _run(args) -> int:
                 state = "ok" if worker_status else f"ERROR {worker_error}"
                 print(f"serial-worker={serial_socket} {state}")
         transport_ready = diagnostics["serial_exists"] if args.direct_serial else bool(worker_status)
-        return 0 if diagnostics["pack_exists"] and diagnostics["pyserial"] and transport_ready else 2
+        return EXIT_OK if diagnostics["pack_exists"] and diagnostics["pyserial"] and transport_ready else EXIT_ERROR
 
     if args.command == "list-blocks":
         pack = PackRepository(args.pack_file or None, args.pack_rev)
@@ -253,7 +312,39 @@ def _run(args) -> int:
                 print(f"{item['block']:>3}  {item['key']}  @{item['offset']} {item['type']}  {item['label']}")
         return 0
 
+    if args.command == "faults":
+        if args.limit < 1 or args.limit > 500:
+            raise ValueError("--limit muss zwischen 1 und 500 liegen")
+        catalog = fault_catalog(PackRepository(args.pack_file or None, args.pack_rev), args.code, args.search, args.limit)
+        if args.json:
+            print(json.dumps(catalog, ensure_ascii=False, indent=2))
+        else:
+            print("\n".join(format_fault_catalog(catalog, args.detail)))
+        return EXIT_OK if catalog["items"] else EXIT_DEVICE_NOT_OK
+
+    if args.command == "network":
+        cpus = _csv_ints(args.cpu, NETWORK_PROTECTION_CPUS, "CPU")
+        blocks = _csv_ints(args.blocks, NETWORK_PROTECTION_BLOCKS, "Netzschutzblock")
+
     service = _service(args)
+
+    if args.command == "status":
+        with service.session() as session:
+            snapshot = collect_status(service, session, include_network=args.network)
+        if args.json:
+            print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        else:
+            print("\n".join(format_status(snapshot)))
+        return EXIT_OK if snapshot["complete"] else EXIT_DEVICE_NOT_OK
+
+    if args.command == "network":
+        with service.session() as session:
+            records = read_network_targets(service, session, cpus, blocks)
+        if args.json:
+            print(json.dumps(records, ensure_ascii=False, indent=2))
+        else:
+            print("\n".join(format_network(records)))
+        return EXIT_OK if all(record["ok"] for record in records) else EXIT_DEVICE_NOT_OK
 
     if args.command == "watch":
         if args.count < 1:
@@ -261,14 +352,23 @@ def _run(args) -> int:
         if args.interval < 0:
             raise ValueError("--interval must not be negative")
         failures = 0
-        print("time\tpacket\tack\trtt_ms\tcrc_errors\tprotocol_errors")
+        if not args.json:
+            print("time\tpacket\tack\trtt_ms\tcrc_errors\tprotocol_errors")
         for packet in range(max(0, args.count)):
             with service.session() as session:
                 response = session.request(b"", packet & 0x0F, service.timeout)
             failures += response.ack is None or not response.ack.positive
-            print(f"{time.strftime('%H:%M:%S')}\t{packet & 0x0F:X}\t{response.ack.positive if response.ack else None}\t{response.elapsed_ms:.1f}\t{response.crc_errors}\t{response.protocol_errors}")
+            ack = response.ack.positive if response.ack else None
+            if args.json:
+                print(json.dumps({
+                    "time": time.strftime("%H:%M:%S"), "packet": packet & 0x0F, "ack": ack,
+                    "rtt_ms": round(response.elapsed_ms, 1), "crc_errors": response.crc_errors,
+                    "protocol_errors": response.protocol_errors,
+                }, ensure_ascii=False))
+            else:
+                print(f"{time.strftime('%H:%M:%S')}\t{packet & 0x0F:X}\t{ack}\t{response.elapsed_ms:.1f}\t{response.crc_errors}\t{response.protocol_errors}")
             time.sleep(max(0.0, args.interval))
-        return 0 if failures == 0 else 3
+        return EXIT_OK if failures == 0 else EXIT_DEVICE_NOT_OK
 
     if args.command == "read":
         if args.read_command == "block":
@@ -329,7 +429,8 @@ def _run(args) -> int:
     if args.command == "auth":
         level = validate_auth_level(args.level, "--level")
         with service.session() as session:
-            result = service.authenticate(session, level, args.pass4 or None)
+            with authenticated_session(service, session, level, args.pass4 or None) as result:
+                pass
         print(json.dumps(result.as_dict(args.show_secret), ensure_ascii=False, indent=2))
         return 0 if result.ok else 3
 
@@ -341,8 +442,14 @@ def _run(args) -> int:
         if args.all_blocks:
             result["skipped_non_addressable_blocks"] = [block for block in all_mapped if block not in blocks]
         write_json_atomic(args.output, result)
-        print(f"backup={args.output} blocks={result['successful_blocks']}/{result['requested_blocks']} failed={result['failed_blocks']}")
-        return 0 if result["failed_blocks"] == 0 else 3
+        if args.json:
+            print(json.dumps({
+                "output": args.output, "successful_blocks": result["successful_blocks"],
+                "requested_blocks": result["requested_blocks"], "failed_blocks": result["failed_blocks"],
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(f"backup={args.output} blocks={result['successful_blocks']}/{result['requested_blocks']} failed={result['failed_blocks']}")
+        return EXIT_OK if result["failed_blocks"] == 0 else EXIT_DEVICE_NOT_OK
 
     if args.command == "write":
         if args.write_command == "apply" and not args.write_enabled:
@@ -354,7 +461,7 @@ def _run(args) -> int:
         block_id, key, metadata = service.pack.resolve_key(args.key, args.block)
         dry_run = args.write_command == "plan" or not args.write_enabled
         validate_block(block_id, writable=not dry_run)
-        with service.session() as session:
+        with service.session() as session, ExitStack() as auth_stack:
             auth_result = None
             before_result = service.read_block(session, block_id)
             if not before_result.ok:
@@ -363,8 +470,10 @@ def _run(args) -> int:
             after = bytearray(before)
             service.pack.encode_value(after, key, args.value, raw_mode=args.raw, block=block_id)
             validate_generic_write_payload(0, block_id, before, bytes(after))
-            if args.write_enabled and before != bytes(after):
-                auth_result = service.authenticate(session, args.auth_level, args.pass4 or None)
+            if not dry_run and before != bytes(after):
+                auth_result = auth_stack.enter_context(authenticated_session(
+                    service, session, args.auth_level, args.pass4 or None
+                ))
                 if not auth_result.ok:
                     raise RuntimeError(f"requested auth level was not granted: {auth_result.granted_level}")
             if before == bytes(after):
@@ -396,10 +505,8 @@ def _run(args) -> int:
                 )
                 audit = {"schema": "dachs-msr2-write-audit/v3", **audit_obj.as_dict()}
             audit["auth"] = auth_result.as_dict(False) if auth_result is not None else None
-        if args.json:
-            print(json.dumps(audit, ensure_ascii=False, indent=2))
-        else:
-            print(json.dumps(audit, ensure_ascii=False, indent=2))
+        # The audit is always machine-readable JSON, with or without --json.
+        print(json.dumps(audit, ensure_ascii=False, indent=2))
         return 0 if audit.get("error") is None and audit.get("readback_ok", True) is not False else 3
 
     if args.command == "tui":
@@ -409,14 +516,20 @@ def _run(args) -> int:
     return 2
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         return _run(args)
-    except (ValueError, RuntimeError, PermissionError, TransportError, FileNotFoundError) as exc:
+    except ProtocolError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except (RuntimeError, PermissionError, TransportError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     except KeyboardInterrupt:
         print("aborted", file=sys.stderr)
         return 130

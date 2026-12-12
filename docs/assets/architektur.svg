@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="780" viewBox="0 0 1200 780" preserveAspectRatio="xMidYMid meet" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="880" viewBox="0 0 1200 880" preserveAspectRatio="xMidYMid meet" role="img" aria-labelledby="title desc">
   <title id="title">Open Dachs Manager – lokale Systemarchitektur</title>
-  <desc id="desc">Webbrowser und API-Clients greifen über den Webdienst zu. Webdienst, CLI und TUI senden ein lokales JSON-Protokoll über Unix-Socket und FIFO an den zentralen Serialworker. Nur dieser öffnet den optischen USB-Lesekopf zum Dachs MSR2. Historie, Audit, Berichte, Konfiguration und Backups bleiben lokal.</desc>
+  <desc id="desc">Webbrowser, Kiosk-Browser und API-Clients greifen über den Webdienst (Port 8084, lokal zusätzlich 127.0.0.1:80) zu. Webdienst, Controller-Automatik, CLI und TUI senden ein lokales JSON-Protokoll über Unix-Socket und FIFO an den zentralen Serialworker, den einzigen Besitzer des optischen USB-Lesekopfs zum Dachs MSR2. Historie, Audit, Berichte, Konfiguration und Backups liegen lokal in SQLite und Dateien. E-Mail-Benachrichtigungen gehen optional per SMTP hinaus. Ein privilegierter Update-Helper installiert Updates nur nach Signaturprüfung.</desc>
   <defs>
     <marker id="arrow-blue" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto">
       <path d="M1 1 11 6 1 11Z" fill="#2563eb"/>
@@ -44,6 +44,7 @@
       .edge-blue { stroke: #2563eb; marker-end: url(#arrow-blue); }
       .edge-indigo { stroke: #4f46e5; marker-end: url(#arrow-indigo); }
       .edge-green { stroke: #059669; marker-end: url(#arrow-green); stroke-dasharray: 6 5; }
+      .edge-plain { fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2.5; stroke: #4f46e5; }
       .edge-orange { stroke: #c2410c; marker-end: url(#arrow-orange); }
       .edge-label-bg { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1; }
       .edge-label { font-size: 11px; font-weight: 760; letter-spacing: .6px; }
@@ -55,79 +56,105 @@
     </style>
   </defs>
 
-  <rect x="1" y="1" width="1198" height="778" rx="22" fill="#f8fafc" stroke="#e2e8f0" stroke-width="2"/>
+  <rect x="1" y="1" width="1198" height="878" rx="22" fill="#f8fafc" stroke="#e2e8f0" stroke-width="2"/>
   <text class="page-title" x="36" y="49">Open Dachs Manager – lokale Systemarchitektur</text>
   <text class="page-copy" x="36" y="79">Ein zentraler Serialworker ordnet alle Zugriffe. Kein Bedienclient öffnet den Adapter direkt.</text>
   <rect x="936" y="31" width="228" height="42" rx="21" fill="#dbeafe" stroke="#93c5fd"/>
   <text class="badge-copy" x="1050" y="57" text-anchor="middle">LOKAL · SERIELL · CLOUD-FREI</text>
 
   <!-- Trust zones. -->
-  <rect class="zone" x="24" y="120" width="220" height="480" rx="18"/>
-  <rect class="zone zone-host" x="264" y="120" width="690" height="480" rx="18"/>
-  <rect class="zone zone-plant" x="974" y="120" width="202" height="480" rx="18"/>
+  <rect class="zone" x="24" y="120" width="220" height="570" rx="18"/>
+  <rect class="zone zone-host" x="264" y="120" width="690" height="570" rx="18"/>
+  <rect class="zone zone-plant" x="974" y="120" width="202" height="570" rx="18"/>
 
   <text class="zone-title" x="44" y="149">LOKALES NETZWERK</text>
   <text class="zone-copy" x="44" y="172">Bedienung und Integrationen</text>
-  <text class="zone-title" x="288" y="149">LINUX-HOST / RASPBERRY PI · SYSTEMD</text>
-  <text class="zone-copy" x="288" y="172">Open Dachs Manager auf DachsCLI</text>
+  <text class="zone-title" x="288" y="149">LINUX-HOST · SYSTEMD</text>
+  <text class="zone-copy" x="288" y="172">Open Dachs Manager (ODM) auf dem Bediengerät</text>
   <text class="zone-title" x="994" y="149">DACHS-ANLAGE</text>
   <text class="zone-copy" x="994" y="172">physischer Zugriff</text>
 
-  <!-- Serial service boundary. -->
-  <rect class="service-zone" x="535" y="180" width="395" height="390" rx="16"/>
+  <!-- Service boundaries. -->
+  <rect class="service-zone" x="535" y="180" width="395" height="360" rx="16"/>
   <text class="zone-title" x="557" y="209" fill="#4f46e5">OPEN-DACHS-MANAGER-SERIAL.SERVICE</text>
+  <rect class="service-zone" x="535" y="560" width="395" height="120" rx="16"/>
+  <text class="zone-title" x="557" y="584" fill="#4f46e5">UPDATE-HELPER · ROOT-DIENST</text>
 
   <!-- Connectors are intentionally drawn before nodes. -->
   <g>
-    <path class="edge edge-blue" d="M224 247 H292"/>
-    <path class="edge edge-blue" d="M224 397 H252 V286 H292"/>
-    <path class="edge edge-indigo" d="M512 252 H557"/>
-    <path class="edge edge-indigo" d="M512 400 H528 V350 H557"/>
+    <path class="edge edge-blue" d="M214 219 H292"/>
+    <path class="edge edge-blue" d="M214 293 H292"/>
+    <path class="edge edge-blue" d="M214 377 H292"/>
+    <path class="edge edge-indigo" d="M512 240 H557"/>
+    <path class="edge edge-plain" d="M512 443 H529"/>
+    <path class="edge edge-indigo" d="M512 533 H529 V350 H557"/>
     <path class="edge edge-indigo" d="M717 310 H744"/>
-    <path class="edge edge-green" d="M310 315 V330 H278 V522 H292"/>
+    <path class="edge edge-green" d="M310 385 V391 H278 V627 H292"/>
+    <path class="edge edge-green" d="M512 627 H570"/>
+    <path class="edge edge-blue" d="M292 650 H214"/>
     <path class="edge edge-orange" d="M909 310 H994"/>
     <path class="edge edge-orange" d="M1075 345 V415"/>
   </g>
 
   <!-- Connector labels. -->
-  <rect class="edge-label-bg" x="229" y="221" width="58" height="21" rx="10"/>
-  <text class="edge-label" x="258" y="236" text-anchor="middle" fill="#2563eb">HTTP :8084</text>
-  <rect class="edge-label-bg" x="230" y="309" width="58" height="21" rx="10"/>
-  <text class="edge-label" x="259" y="324" text-anchor="middle" fill="#2563eb">/API/V1</text>
+  <rect class="edge-label-bg" x="216" y="191" width="72" height="21" rx="10"/>
+  <text class="edge-label" x="252" y="206" text-anchor="middle" fill="#2563eb">HTTP :8084</text>
+  <rect class="edge-label-bg" x="216" y="265" width="72" height="21" rx="10"/>
+  <text class="edge-label" x="252" y="280" text-anchor="middle" fill="#2563eb">LOKAL :80</text>
+  <rect class="edge-label-bg" x="216" y="349" width="72" height="21" rx="10"/>
+  <text class="edge-label" x="252" y="364" text-anchor="middle" fill="#2563eb">/API/V1</text>
+  <rect class="edge-label-bg" x="216" y="623" width="72" height="21" rx="10"/>
+  <text class="edge-label" x="252" y="638" text-anchor="middle" fill="#2563eb">SMTP</text>
   <rect class="edge-label-bg" x="916" y="282" width="74" height="21" rx="10"/>
   <text class="edge-label" x="953" y="297" text-anchor="middle" fill="#c2410c">EXKLUSIV</text>
   <rect class="edge-label-bg" x="1043" y="371" width="64" height="21" rx="10"/>
   <text class="edge-label" x="1075" y="386" text-anchor="middle" fill="#c2410c">OPTISCH</text>
 
   <!-- Network clients. -->
-  <rect class="node input" x="44" y="195" width="180" height="105" rx="13"/>
-  <text class="node-kicker" x="64" y="222" fill="#2563eb">SESSION / ROLLE</text>
-  <text class="node-title" x="64" y="250">Webbrowser</text>
-  <text class="node-copy" x="64" y="276">Bedienung · Monitoring</text>
+  <rect class="node input" x="44" y="188" width="170" height="62" rx="13"/>
+  <text class="node-kicker" x="62" y="209" fill="#2563eb">SESSION / ROLLE</text>
+  <text class="node-title" x="62" y="237">Webbrowser</text>
 
-  <rect class="node input" x="44" y="335" width="180" height="120" rx="13"/>
-  <text class="node-kicker" x="64" y="362" fill="#2563eb">BEARER-TOKEN</text>
-  <text class="node-title" x="64" y="390">EDOMI / API</text>
-  <text class="node-copy" x="64" y="416">Scopes: read · history</text>
-  <text class="node-copy" x="64" y="438">write nur mit Freigabe</text>
+  <rect class="node input" x="44" y="262" width="170" height="62" rx="13"/>
+  <text class="node-kicker" x="62" y="283" fill="#2563eb">LOKALER KIOSK</text>
+  <text class="node-title" x="62" y="311">Kiosk-Browser</text>
 
-  <!-- Web, terminal and local persistence. -->
-  <rect class="node process" x="292" y="190" width="220" height="125" rx="14"/>
-  <text class="node-kicker" x="316" y="218" fill="#4f46e5">WEB-SERVICE</text>
-  <text class="node-title" x="316" y="248">Weboberfläche / API</text>
-  <text class="node-copy" x="316" y="274">UI · REST · Monitorloop</text>
-  <text class="node-copy mono" x="316" y="297">0.0.0.0:8084</text>
+  <rect class="node input" x="44" y="329" width="170" height="96" rx="13"/>
+  <text class="node-kicker" x="62" y="351" fill="#2563eb">BEARER-TOKEN</text>
+  <text class="node-title" x="62" y="378">EDOMI / API v1</text>
+  <text class="node-copy" x="62" y="400">Scopes: read · history</text>
+  <text class="node-copy" x="62" y="418">write nur mit Freigabe</text>
 
-  <rect class="node process" x="292" y="350" width="220" height="100" rx="14"/>
-  <text class="node-kicker" x="316" y="377" fill="#4f46e5">TERMINAL</text>
-  <text class="node-title" x="316" y="405">CLI / TUI</text>
-  <text class="node-copy" x="316" y="430">Diagnose · Backup · Dry-Run</text>
+  <rect class="node external" x="44" y="580" width="170" height="90" rx="13"/>
+  <text class="node-kicker" x="62" y="603" fill="#c2410c">SMTP · OPTIONAL</text>
+  <text class="node-title" x="62" y="630">E-Mail-Server</text>
+  <text class="node-copy" x="62" y="652">Störungsmeldungen</text>
 
-  <rect class="node storage" x="292" y="460" width="220" height="120" rx="14"/>
-  <text class="node-kicker" x="316" y="484" fill="#047857">LOKALE DATEN</text>
-  <text class="node-title" x="316" y="510">SQLite + Dateien</text>
-  <text class="node-copy" x="316" y="536">Historie · Audit · Berichte</text>
-  <text class="node-copy" x="316" y="553">Konfiguration · Backups</text>
+  <!-- Web service, automation, terminal and local persistence. -->
+  <rect class="node process" x="292" y="188" width="220" height="197" rx="14"/>
+  <text class="node-kicker" x="316" y="216" fill="#4f46e5">WEB-SERVICE</text>
+  <text class="node-title" x="316" y="246">Web-Dienst</text>
+  <text class="node-copy" x="316" y="272">UI · Prozessbild · Historie</text>
+  <text class="node-copy" x="316" y="294">REST · API v1 · Monitorloop</text>
+  <text class="node-copy" x="316" y="316">Auth · Rollen · Audit</text>
+  <text class="node-copy mono" x="316" y="342">0.0.0.0:8084</text>
+  <text class="node-copy mono" x="316" y="362">127.0.0.1:80 (lokal)</text>
+
+  <rect class="node process" x="292" y="397" width="220" height="92" rx="14"/>
+  <text class="node-kicker" x="316" y="420" fill="#4f46e5">CONTROLLER · IM WEB-DIENST</text>
+  <text class="node-title" x="316" y="446">Automatik</text>
+  <text class="node-copy" x="316" y="467" font-size="13">Uhrsync · Laufzeitzähler-Reset</text>
+  <text class="node-copy" x="316" y="483" font-size="12">opt-in, gleiche FIFO-Sitzung</text>
+
+  <rect class="node process" x="292" y="501" width="220" height="64" rx="14"/>
+  <text class="node-kicker" x="316" y="522" fill="#4f46e5">TERMINAL</text>
+  <text class="node-title" x="316" y="546">CLI / TUI</text>
+
+  <rect class="node storage" x="292" y="577" width="220" height="100" rx="14"/>
+  <text class="node-kicker" x="316" y="598" fill="#047857">LOKALE DATEN</text>
+  <text class="node-title" x="316" y="624">SQLite + Dateien</text>
+  <text class="node-copy" x="316" y="647">Historie · Audit · Berichte</text>
+  <text class="node-copy" x="316" y="665">Konfiguration · Backups</text>
 
   <!-- One serial service: queue plus the only adapter owner. -->
   <text class="edge-label" x="637" y="226" text-anchor="middle" fill="#4f46e5">LOKALES JSON-PROTOKOLL</text>
@@ -141,18 +168,24 @@
   <rect class="node process" x="744" y="235" width="165" height="150" rx="14"/>
   <text class="node-kicker" x="826.5" y="263" text-anchor="middle" fill="#4f46e5">GERÄTEBESITZER</text>
   <text class="node-title" x="826.5" y="294" text-anchor="middle">Serialworker</text>
-  <text class="node-copy" x="826.5" y="322" text-anchor="middle">öffnet allein den Adapter</text>
+  <text class="node-copy" x="826.5" y="322" text-anchor="middle">exklusiver Adapter</text>
   <text class="node-copy" x="826.5" y="346" text-anchor="middle">Frames · CRC</text>
   <text class="node-copy mono" x="826.5" y="370" text-anchor="middle">19200 · 8N1</text>
 
-  <text class="zone-copy" x="557" y="438">FIFO verhindert überlappende Telegramme.</text>
-  <text class="zone-copy" x="557" y="463">Antworten laufen über dieselbe Sitzung zurück.</text>
-  <text class="zone-copy mono" x="557" y="506">/run/open-dachs-manager/serial.sock</text>
-  <text class="zone-copy" x="557" y="535">Nur der Worker öffnet das serielle Gerät.</text>
+  <text class="zone-copy" x="557" y="423">FIFO verhindert überlappende Telegramme.</text>
+  <text class="zone-copy" x="557" y="446">Antworten laufen über dieselbe Sitzung zurück.</text>
+  <text class="zone-copy mono" x="557" y="479">/run/open-dachs-manager/serial.sock</text>
+  <text class="zone-copy" x="557" y="508">Nur der Worker öffnet das serielle Gerät.</text>
+
+  <!-- Privileged update helper. -->
+  <rect class="node external" x="570" y="594" width="340" height="74" rx="14"/>
+  <text class="node-kicker" x="588" y="614" fill="#c2410c">PRIVILEGIERTER HILFSDIENST</text>
+  <text class="node-title" x="588" y="640">Update-Helper</text>
+  <text class="node-copy" x="588" y="660">Anfrage → Signaturprüfung → Installation</text>
 
   <!-- Physical serial path. -->
   <rect class="node external" x="994" y="210" width="162" height="135" rx="14"/>
-  <text class="node-kicker" x="1075" y="238" text-anchor="middle" fill="#c2410c">USB / SERIELL</text>
+  <text class="node-kicker" x="1075" y="238" text-anchor="middle" fill="#c2410c">USB / SERIELL · FTDI</text>
   <text class="node-title" x="1075" y="270" text-anchor="middle">Optischer</text>
   <text class="node-title" x="1075" y="294" text-anchor="middle">Lesekopf</text>
   <text class="node-copy mono" x="1075" y="322" text-anchor="middle">by-id → ttyUSB0</text>
@@ -164,12 +197,12 @@
   <text class="node-copy" x="1075" y="531" text-anchor="middle">CPU 1 / CPU 2</text>
 
   <!-- Cross-cutting write safety, deliberately separate from the read path. -->
-  <rect class="safety" x="24" y="622" width="1152" height="112" rx="16"/>
-  <circle cx="58" cy="660" r="18" fill="#ffedd5" stroke="#fb923c"/>
-  <path d="M50 660 56 666 67 653" fill="none" stroke="#c2410c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <text class="safety-title" x="91" y="649">GEPRÜFTER SCHREIBPFAD</text>
-  <text class="safety-flow" x="91" y="677">Lesen → Validieren / CAS → Freigabe → Auth / PW4 → <tspan fill="#b91c1c">Schreiben</tspan> → ACK → Readback → Audit</text>
-  <text class="safety-copy" x="91" y="708">Dry-Run für breite oder unbekannte Änderungen · Schreiben nur absichtlich freigeschaltet und berechtigt</text>
+  <rect class="safety" x="24" y="712" width="1152" height="112" rx="16"/>
+  <circle cx="58" cy="750" r="18" fill="#ffedd5" stroke="#fb923c"/>
+  <path d="M50 750 56 756 67 743" fill="none" stroke="#c2410c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text class="safety-title" x="91" y="739">GEPRÜFTER SCHREIBPFAD</text>
+  <text class="safety-flow" x="91" y="767">Lesen → Validieren / CAS → Freigabe → Auth / PW4 → <tspan fill="#b91c1c">Schreiben</tspan> → ACK → Readback → Audit</text>
+  <text class="safety-copy" x="91" y="798">Dry-Run für breite oder unbekannte Änderungen · Schreiben nur absichtlich freigeschaltet und berechtigt</text>
 
-  <text class="footer" x="36" y="762">Historie, Audit, Berichte, Konfiguration und SHA-256-geprüfte Backups bleiben lokal; HTTPS ist optional über einen Reverse Proxy möglich.</text>
+  <text class="footer" x="36" y="852">Historie, Audit, Berichte, Konfiguration und SHA-256-geprüfte Backups bleiben lokal; Updates installiert nur der Helper nach Signaturprüfung; HTTPS optional über Reverse Proxy.</text>
 </svg>

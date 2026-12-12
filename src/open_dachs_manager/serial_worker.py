@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 from contextlib import suppress
 import json
+import math
+import select
 import os
 from pathlib import Path
 import queue
@@ -22,6 +24,7 @@ import threading
 import time
 from typing import Callable
 
+from .auth import deauthenticate, validate_deauthentication
 from .transport import BlockResult, Frame, Response, SerialSession, TransportError
 
 
@@ -103,7 +106,7 @@ class SerialWorkerSession:
 
     def __init__(self, socket_path: str | Path = DEFAULT_SERIAL_WORKER_SOCKET,
                  queue_timeout: float = 120.0):
-        if queue_timeout <= 0:
+        if not math.isfinite(queue_timeout) or queue_timeout <= 0:
             raise ValueError("serial worker queue timeout must be greater than zero")
         self.socket_path = str(socket_path)
         self.queue_timeout = float(queue_timeout)
@@ -124,18 +127,35 @@ class SerialWorkerSession:
         self._file = client.makefile("rwb")
         return self
 
+    def _disconnect(self):
+        # Buffered close can flush and raise BrokenPipeError. Always close both
+        # handles without masking the original transport/operation exception.
+        try:
+            if self._file is not None:
+                with suppress(OSError):
+                    self._file.close()
+        finally:
+            if self._socket is not None:
+                with suppress(OSError):
+                    self._socket.close()
+            self._file = None
+            self._socket = None
+
     def __exit__(self, exc_type, exc, tb):
-        if exc_type is None and self.is_open:
-            try:
-                self._rpc("close")
-            except Exception:
-                pass
-        if self._file is not None:
-            self._file.close()
-        if self._socket is not None:
-            self._socket.close()
-        self._file = None
-        self._socket = None
+        cleanup_error = None
+        try:
+            if self.is_open:
+                try:
+                    self._rpc("close")
+                except Exception as error:
+                    cleanup_error = error
+        finally:
+            self._disconnect()
+        if cleanup_error is not None:
+            if exc is not None:
+                exc.add_note("worker lease cleanup unconfirmed")
+            elif exc_type is None:
+                raise cleanup_error
 
     @property
     def is_open(self) -> bool:
@@ -150,6 +170,7 @@ class SerialWorkerSession:
             "id": self._request_id,
             "method": method,
             "params": parameters,
+            "deadline": time.monotonic() + self.queue_timeout,
         }
         raw = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
         try:
@@ -157,7 +178,8 @@ class SerialWorkerSession:
             self._file.flush()
             response_raw = self._file.readline(MAX_MESSAGE_BYTES + 1)
         except (OSError, socket.timeout) as exc:
-            raise TransportError(f"serial worker request failed or queue timed out: {exc}") from exc
+            self._disconnect()
+            raise TransportError("serial worker timeout/disconnect; operation outcome uncertain; do not retry writes") from exc
         if not response_raw:
             raise TransportError("serial worker closed the connection without a response")
         if len(response_raw) > MAX_MESSAGE_BYTES:
@@ -180,6 +202,12 @@ class SerialWorkerSession:
 
     def ping(self) -> dict:
         return dict(self._rpc("ping") or {})
+
+    def quiesce(self) -> dict:
+        return dict(self._rpc("quiesce") or {})
+
+    def resume(self) -> dict:
+        return dict(self._rpc("resume") or {})
 
     def next_packet(self) -> int:
         return int(self._rpc("next_packet"))
@@ -224,6 +252,8 @@ class SerialWorkerServer:
                  session_factory: Callable[[], SerialSession] | None = None):
         if queue_size < 1:
             raise ValueError("queue size must be at least one")
+        if not math.isfinite(client_idle_timeout) or client_idle_timeout <= 0:
+            raise ValueError("client idle timeout must be finite and positive")
         self.socket_path = Path(socket_path)
         self.port = str(port)
         self.baud = int(baud)
@@ -242,6 +272,15 @@ class SerialWorkerServer:
         self.connections = 0
         self.requests = 0
         self.last_error: str | None = None
+        self.quiesced = False
+        self.cleanup_uncertain = False
+        self.transport_uncertain = False
+        self.origin_reason: dict | None = None
+        self.refused_while_latched = 0
+        self.last_client_event: str | None = None
+        self._lease_exchange_start = 0
+        self._lease_password: str | None = None
+        self._lease_reads: set[tuple[int, int]] = set()
 
     def _open_physical(self) -> SerialSession:
         if self.physical_session is None or not self.physical_session.is_open:
@@ -269,21 +308,91 @@ class SerialWorkerServer:
             "requests": self.requests,
             "uptime_seconds": round(time.time() - self.started_at, 1),
             "last_error": self.last_error,
+            "quiesced": self.quiesced,
+            "cleanup_uncertain": self.cleanup_uncertain,
+            "transport_uncertain": self.transport_uncertain,
+            "origin_reason": self.origin_reason,
+            "refused_while_latched": self.refused_while_latched,
+            "last_client_event": self.last_client_event,
         }
+
+    def _capture_transport_origin(self, method="cleanup", params=None):
+        session = self.physical_session
+        if session is None or not getattr(session, "uncertain", False):
+            return
+        self.transport_uncertain = True
+        if self.origin_reason is not None:
+            return
+        params = params or {}
+        # Never exception messages, payloads or PW4.
+        reason = getattr(session, "uncertain_reason", None)
+        allowed_reasons = {"partial_write", "noise", "bad_crc", "unexpected_ack", "negative_ack",
+                           "partial_ack", "unsolicited_data", "duplicate_device_seq", "trailing_input",
+                           "sync_not_positive", "pending_input", "write_failed", "read_failed",
+                           "ack_write_failed", "ack_timeout", "data_timeout"}
+        phase = getattr(session, "exchange_phase", None)
+        self.origin_reason = {
+            "reason": reason if reason in allowed_reasons else "transport_uncertain",
+            "class": "TransportError",
+            "phase": phase if phase in {"sync", "data", "cleanup"} else "unknown",
+            "method": method if method in {"read_block", "write_block", "request", "sync", "cleanup"} else "unknown",
+            "block": params.get("block") if type(params.get("block")) is int and 0 <= params["block"] <= 255 else None,
+            "exchange_index_in_lease": getattr(session, "exchange_index", 0) - self._lease_exchange_start,
+            "latched_at": time.time(),
+        }
+        detail = getattr(session, "uncertain_detail", None)
+        if isinstance(detail, dict):
+            self.origin_reason["detail"] = {
+                str(k): v for k, v in detail.items()
+                if type(v) is int and 0 <= v <= 255
+            }
+        self.last_error = "serial transport latched: " + self.origin_reason["reason"]
 
     def _dispatch(self, method: str, params: dict, queue_wait_ms: float):
         if method == "ping":
             return self._status(queue_wait_ms)
+        if method == "quiesce":
+            self._cleanup_lease()
+            if self.cleanup_uncertain or self.transport_uncertain:
+                raise TransportError("worker cleanup/transport uncertain; quiesce refused")
+            self.quiesced = True
+            self._close_physical()
+            return self._status(queue_wait_ms)
+        if method == "resume":
+            if self.cleanup_uncertain or self.transport_uncertain:
+                raise TransportError("worker recovery required; resume refused")
+            self.quiesced = False
+            return self._status(queue_wait_ms)
+        cleanup_payload = bytes.fromhex(str(params.get("payload_hex") or "")) if method == "request" else b""
+        cleanup_request = (len(cleanup_payload) == 6 and cleanup_payload[0] == 0x7E
+                           and cleanup_payload[-1] == 0)
+        if self.quiesced:
+            raise TransportError("worker quiesced; all serial admission refused")
+        if (self.cleanup_uncertain or self.transport_uncertain) and not cleanup_request:
+            self.refused_while_latched += 1
+            raise TransportError("worker quiesced or uncertain; serial admission refused")
         session = self._open_physical()
         if method == "next_packet":
             return session.next_packet()
         if method == "request":
-            return _response_to_dict(session.request(
-                bytes.fromhex(str(params.get("payload_hex") or "")),
-                int(params["packet"]),
-                float(params.get("timeout", 0.9)),
-                int(params.get("cpu", 0)),
-            ))
+            payload = bytes.fromhex(str(params.get("payload_hex") or ""))
+            auth = payload[:1] == b"\x7e"
+            if auth:
+                if (len(payload) != 6 or not payload[1:5].isdigit()
+                        or int(params.get("cpu", 0)) != 0):
+                    raise ValueError("invalid authentication request")
+                self._lease_password = payload[1:5].decode("ascii")
+            response = session.request(payload, int(params["packet"]),
+                                       float(params.get("timeout", 0.9)), int(params.get("cpu", 0)))
+            if auth and payload[-1] == 0:
+                validate_deauthentication(response, self._lease_password)
+                self._lease_password = None
+            # Strip request credentials even when a test/custom physical
+            # adapter does not redact them itself. Data remains private RPC.
+            if auth:
+                response = Response(b"", response.ack, response.data, response.elapsed_ms,
+                                    response.crc_errors, response.protocol_errors)
+            return _response_to_dict(response)
         if method == "sync":
             return _response_to_dict(session.sync(
                 int(params.get("packet", 0)), float(params.get("timeout", 0.9)),
@@ -291,21 +400,21 @@ class SerialWorkerServer:
             ))
         if method == "read_block":
             packet = params.get("packet")
-            return _block_to_dict(session.read_block(
-                int(params["block"]),
-                None if packet is None else int(packet),
-                float(params.get("timeout", 0.9)),
-                int(params.get("cpu", 0)),
-            ))
+            block, cpu = int(params["block"]), int(params.get("cpu", 0))
+            result = session.read_block(block, None if packet is None else int(packet),
+                                        float(params.get("timeout", 0.9)), cpu)
+            if result.ok:
+                self._lease_reads.add((cpu, block))
+            return _block_to_dict(result)
         if method == "write_block":
             packet = params.get("packet")
+            block, cpu = int(params["block"]), int(params.get("cpu", 0))
+            if (cpu, block) not in self._lease_reads:
+                raise TransportError("write requires successful read in the same lease")
+            self._lease_reads.discard((cpu, block))
             return _response_to_dict(session.write_block(
-                int(params["block"]),
-                bytes.fromhex(str(params.get("payload_hex") or "")),
-                None if packet is None else int(packet),
-                float(params.get("timeout", 0.9)),
-                int(params.get("cpu", 0)),
-            ))
+                block, bytes.fromhex(str(params.get("payload_hex") or "")),
+                None if packet is None else int(packet), float(params.get("timeout", 0.9)), cpu))
         raise ValueError(f"unsupported serial worker method: {method}")
 
     @staticmethod
@@ -313,11 +422,33 @@ class SerialWorkerServer:
         stream.write(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
         stream.flush()
 
+    def _cleanup_lease(self) -> None:
+        password, self._lease_password = self._lease_password, None
+        self._lease_reads.clear()
+        if password:
+            try:
+                if self.physical_session is None:
+                    raise TransportError("physical session unavailable for cleanup")
+                deauthenticate(self.physical_session, password)
+            except Exception:
+                self.cleanup_uncertain = True
+                if self.origin_reason is None:
+                    self.last_error = "MSR2 cleanup unconfirmed; operator recovery required"
+        self._capture_transport_origin()
+
+    @staticmethod
+    def _peer_present(connection) -> bool:
+        poll = select.poll()
+        poll.register(connection, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
+        return not poll.poll(0)
+
     def _serve_client(self, accepted_at: float, connection: socket.socket) -> None:
+        self._lease_exchange_start = getattr(self.physical_session, "exchange_index", 0)
         queue_wait_ms = (time.monotonic() - accepted_at) * 1000.0
         connection.settimeout(self.client_idle_timeout)
+        # Once started, a lease drains even after SIGTERM; queued leases do not.
         with connection, connection.makefile("rwb") as stream:
-            while not self.stop_event.is_set():
+            while True:
                 try:
                     raw = stream.readline(MAX_MESSAGE_BYTES + 1)
                 except (OSError, socket.timeout):
@@ -325,6 +456,7 @@ class SerialWorkerServer:
                 if not raw:
                     return
                 request_id = None
+                method, params = "unknown", {}
                 try:
                     if len(raw) > MAX_MESSAGE_BYTES:
                         raise ValueError("serial worker request exceeded the protocol limit")
@@ -334,44 +466,77 @@ class SerialWorkerServer:
                         raise ValueError("unsupported serial worker protocol version")
                     method = str(request.get("method") or "")
                     if method == "close":
+                        self._cleanup_lease()
+                        if self.cleanup_uncertain:
+                            raise TransportError("worker lease cleanup uncertain")
                         self._send(stream, {"id": request_id, "ok": True, "result": True})
                         return
+                    deadline = request.get("deadline")
+                    mutating = method in {"write_block", "request", "quiesce", "resume"}
+                    if deadline is None and mutating:
+                        raise ValueError("state-changing RPC requires deadline")
+                    if deadline is not None:
+                        deadline = float(deadline)
+                        if not math.isfinite(deadline) or time.monotonic() >= deadline:
+                            raise TransportError("worker request expired before dispatch; not executed")
+                    if not self._peer_present(connection):
+                        return
+                    params = dict(request.get("params") or {})
+                    if "timeout" in params:
+                        timeout = float(params["timeout"])
+                        if not math.isfinite(timeout) or not 0 < timeout <= 30:
+                            raise ValueError("serial RPC timeout must be finite in (0, 30]")
+                        if mutating and deadline - time.monotonic() < timeout * 2 + 0.05:
+                            raise TransportError("insufficient deadline budget; not executed")
                     self.requests += 1
-                    result = self._dispatch(method, dict(request.get("params") or {}), queue_wait_ms)
+                    result = self._dispatch(method, params, queue_wait_ms)
+                    self._capture_transport_origin(method, params)
                     self._send(stream, {"id": request_id, "ok": True, "result": result})
                 except Exception as exc:
-                    self.last_error = str(exc)
-                    if isinstance(exc, TransportError):
-                        self._close_physical()
+                    # Do not interpolate arbitrary request/adapter exception
+                    # text: either can contain credential frames.
+                    self._capture_transport_origin(method, params)
+                    if isinstance(exc, OSError):
+                        self.last_client_event = "client disconnected"
+                    elif self.origin_reason is None and not self.cleanup_uncertain:
+                        self.last_error = "worker request failed: " + exc.__class__.__name__
+                    self._cleanup_lease()
                     try:
-                        self._send(stream, {
-                            "id": request_id,
-                            "ok": False,
-                            "error_type": exc.__class__.__name__,
-                            "error": str(exc),
-                        })
+                        self._send(stream, {"id": request_id, "ok": False,
+                                            "error_type": exc.__class__.__name__,
+                                            "error": (self.last_error or "client disconnected") + "; operation/cleanup may be uncertain"})
                     except OSError:
-                        return
+                        pass
+                    return
 
     def _worker_loop(self) -> None:
-        while not self.stop_event.is_set():
-            job = self.jobs.get()
-            if job is None:
-                break
-            accepted_at, connection = job
-            self.connections += 1
-            try:
-                self._serve_client(accepted_at, connection)
-            except OSError as exc:
-                # A web/client process may disappear while its buffered socket
-                # file is being closed (notably during a coordinated systemd
-                # restart).  That ends only this FIFO lease and must not kill
-                # the worker thread or produce a shutdown traceback.
-                if not self.stop_event.is_set():
-                    self.last_error = str(exc)
-                with suppress(OSError):
-                    connection.close()
-        self._close_physical()
+        try:
+            while not self.stop_event.is_set():
+                job = self.jobs.get()
+                if job is None:
+                    break
+                accepted_at, connection = job
+                self.connections += 1
+                try:
+                    self._serve_client(accepted_at, connection)
+                except OSError:
+                    self.last_client_event = "client disconnected"
+                finally:
+                    self._cleanup_lease()
+                    with suppress(OSError):
+                        connection.close()
+        finally:
+            self._cleanup_lease()
+            self._close_physical()
+            with suppress(FileNotFoundError):
+                self.socket_path.unlink()
+            while True:
+                try:
+                    job = self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+                if job is not None:
+                    job[1].close()
 
     def _remove_stale_socket(self) -> None:
         if not os.path.lexists(self.socket_path):
@@ -408,7 +573,7 @@ class SerialWorkerServer:
         os.chmod(self.socket_path, 0o660)
         listener.listen(128)
         listener.settimeout(0.5)
-        self.worker_thread = threading.Thread(target=self._worker_loop, name="dachs-serial-fifo", daemon=True)
+        self.worker_thread = threading.Thread(target=self._worker_loop, name="dachs-serial-fifo", daemon=False)
         self.worker_thread.start()
         self.ready_event.set()
         try:
@@ -421,7 +586,10 @@ class SerialWorkerServer:
                     if self.stop_event.is_set():
                         break
                     raise
-                self.jobs.put((time.monotonic(), connection))
+                try:
+                    self.jobs.put_nowait((time.monotonic(), connection))
+                except queue.Full:
+                    connection.close()
         finally:
             self.stop()
 
@@ -441,11 +609,13 @@ class SerialWorkerServer:
             pass
         if self.worker_thread is not None and self.worker_thread is not threading.current_thread():
             self.worker_thread.join(timeout=5.0)
-        self._close_physical()
-        try:
-            self.socket_path.unlink()
-        except FileNotFoundError:
-            pass
+        # Only the FIFO thread closes the physical handle after active lease
+        # cleanup. Never race a live write after a bounded join timeout.
+        if self.worker_thread is None:
+            self._close_physical()
+        if self.worker_thread is None or not self.worker_thread.is_alive():
+            with suppress(FileNotFoundError):
+                self.socket_path.unlink()
 
 
 def build_parser() -> argparse.ArgumentParser:
