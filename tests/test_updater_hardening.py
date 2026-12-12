@@ -13,6 +13,29 @@ from test_update_helper import helper
 from open_dachs_manager.updater import UpdateManager, UpdatePaths
 
 
+@contextlib.contextmanager
+def owned_by_root_in_test():
+    """Unprivileged CI: report files of the test user as uid 0 so the helper's
+    real ownership checks still run. No effect when the suite runs as root."""
+    euid = os.geteuid()
+    if euid == 0:
+        yield
+        return
+    real_fstat, real_lstat = os.fstat, os.lstat
+    extra = ("st_atime", "st_mtime", "st_ctime", "st_atime_ns", "st_mtime_ns", "st_ctime_ns")
+
+    def as_root(info):
+        if info.st_uid != euid:
+            return info
+        values = list(info[:10]); values[4] = 0
+        return os.stat_result(values, {name: getattr(info, name) for name in extra})
+
+    with mock.patch.object(helper.os, "fstat", lambda *a, **k: as_root(real_fstat(*a, **k))), \
+            mock.patch.object(helper.os, "lstat", lambda *a, **k: as_root(real_lstat(*a, **k))):
+        yield
+
+
+
 class RecoveryTests(unittest.TestCase):
     def test_helper_quiesce_waits_for_actual_worker_lease(self):
         from open_dachs_manager.serial_worker import SerialWorkerServer, SerialWorkerSession
@@ -52,7 +75,7 @@ class RecoveryTests(unittest.TestCase):
             db = sqlite3.connect(source); db.execute("create table audit(value text)")
             db.execute("insert into audit values ('original')"); db.commit(); db.close()
             target.touch()
-            with mock.patch.multiple(helper, DATABASE=source, BACKUPS=root), mock.patch.object(helper, "ensure_root_dir"):
+            with mock.patch.multiple(helper, DATABASE=source, BACKUPS=root), mock.patch.object(helper, "ensure_root_dir"), owned_by_root_in_test():
                 helper.sqlite_backup("a" * 32); original = target.read_bytes()
                 db = sqlite3.connect(source); db.execute("insert into audit values ('new')"); db.commit(); db.close()
                 with mock.patch.object(helper.os, "replace", side_effect=OSError("power loss before rename")):
@@ -66,7 +89,7 @@ class RecoveryTests(unittest.TestCase):
     def test_empty_source_never_publishes_backup(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); source = root / "empty.db"; source.touch()
-            with mock.patch.multiple(helper, DATABASE=source, BACKUPS=root), mock.patch.object(helper, "ensure_root_dir"):
+            with mock.patch.multiple(helper, DATABASE=source, BACKUPS=root), mock.patch.object(helper, "ensure_root_dir"), owned_by_root_in_test():
                 with self.assertRaisesRegex(helper.Failure, "backup-source-empty"): helper.sqlite_backup("b" * 32)
             self.assertFalse((root / ("b" * 32 + ".db")).exists())
 
@@ -133,7 +156,7 @@ class RecoveryTests(unittest.TestCase):
                 if number != 1: (backups / (request + ".db")).write_bytes(b"db")
                 for p in backups.glob(request + "*"): os.utime(p, (number + 1, number + 1))
             (evidence / "protected.json").write_text(json.dumps({"request_id": "0" * 32, "status": "recovery-required"}))
-            with mock.patch.multiple(helper, RELEASES=releases, BACKUPS=backups, EVIDENCE=evidence), mock.patch.object(helper, "ensure_root_dir"):
+            with mock.patch.multiple(helper, RELEASES=releases, BACKUPS=backups, EVIDENCE=evidence), mock.patch.object(helper, "ensure_root_dir"), owned_by_root_in_test():
                 helper.prune(releases / "old", releases / "current")
             self.assertTrue((backups / ("0" * 32 + "-files")).exists())
             for number in (1, 2): self.assertFalse(list(backups.glob(f"{number:032x}*")))
@@ -155,7 +178,7 @@ class BackupTemporaryCleanupTests(unittest.TestCase):
             temp.chmod(0o600)
             final = root / ('a' * 32 + '.db'); final.write_bytes(b'backup')
             unrelated = root / '.other.db'; unrelated.write_bytes(b'keep')
-            with mock.patch.object(helper, 'BACKUPS', root), mock.patch.object(helper, 'ensure_root_dir'):
+            with mock.patch.object(helper, 'BACKUPS', root), mock.patch.object(helper, 'ensure_root_dir'), owned_by_root_in_test():
                 helper.cleanup_crash_backup_temps()
             self.assertFalse(temp.exists())
             self.assertTrue(final.exists())
