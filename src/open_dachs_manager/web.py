@@ -117,6 +117,7 @@ from .network_protection import (
     validate_network_block,
     validate_network_cpu,
 )
+from .serial_port import serial_port_argument
 from .serial_worker import DEFAULT_SERIAL_WORKER_SOCKET
 from .service import (
     BACKUP_LEGACY_TARGETS,
@@ -130,7 +131,7 @@ from .service import (
     write_json_atomic,
     write_json_exclusive,
 )
-from .transport import TransportError, validate_block
+from .transport import ConnectionLostDuringOperation, TransportError, validate_block
 from .updater import UpdateManager
 from .controller_automation import (
     CLOCK_SYNC_AUTH_LEVEL,
@@ -244,6 +245,32 @@ def note_live_poll(client: str, now: float) -> float | None:
     if previous is not None and now - previous > LOG_LIVE_POLL_GAP_SECONDS:
         return now - previous
     return None
+
+
+def attach_connection_recovery(audit: dict, *errors) -> None:
+    """Hang the worker's recovery facts onto an uncertain write audit.
+
+    Only small integer/enum facts: the worker reconnected and read the state but
+    never repeated the action, so the outcome stays unknown for the operator.
+    """
+    for error in errors:
+        recovery = getattr(error, "recovery", None)
+        if not isinstance(error, ConnectionLostDuringOperation) or not isinstance(recovery, dict):
+            continue
+        snapshot = recovery.get("state_snapshot")
+        audit["recovery"] = {
+            "outcome": "unknown",
+            "reconnected": bool(recovery.get("reconnected")),
+            "resumed": bool(recovery.get("resumed")),
+            "privilege_cleanup": str(recovery.get("privilege_cleanup") or "failed")[:16],
+            "action_repeated": False,
+            "state_snapshot": (
+                {str(key): value for key, value in snapshot.items()
+                 if type(value) in (int, bool) or value is None}
+                if isinstance(snapshot, dict) else None
+            ),
+        }
+        return
 
 
 def configure_logging() -> None:
@@ -9345,6 +9372,7 @@ class DachsWebApp:
                                 "read-only Nachprüfung des Reglerzustands blieb unklar"
                             )
                     audit["error"] = "; ".join(dict.fromkeys(error_messages)) or None
+                    attach_connection_recovery(audit, operation_error, cleanup_error)
                     audit["uncertain"] = bool(
                         audit["write_uncertain"]
                         or audit["cleanup_uncertain"]
@@ -9371,6 +9399,7 @@ class DachsWebApp:
                                 }
         except (APIRequestConflictError, ValueError, KeyError, PermissionError, TransportError) as exc:
             audit["error"] = str(exc)
+            attach_connection_recovery(audit, exc)
             if audit["write_intent_id"]:
                 audit.update({
                     "write_intent_resolved": False,
@@ -10043,6 +10072,7 @@ class DachsWebApp:
                             if audit["error"]
                             else str(cleanup_error)
                         )
+                    attach_connection_recovery(audit, operation_error, cleanup_error)
                     result = {
                         **audit,
                         "ok": bool(
@@ -10053,6 +10083,7 @@ class DachsWebApp:
                     }
         except (APIRequestConflictError, ValueError, KeyError, PermissionError, TransportError) as exc:
             audit["error"] = str(exc)
+            attach_connection_recovery(audit, exc)
             self.store.audit(recorded_at, username, 0, audit)
             raise
         except Exception as exc:
@@ -13078,7 +13109,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default=os.environ.get("OPEN_DACHS_WEB_HOST", "0.0.0.0"))
     parser.add_argument("--web-port", "--port", dest="web_port", type=int, default=int(os.environ.get("OPEN_DACHS_WEB_PORT", "8084")))
-    parser.add_argument("--serial-port", default=os.environ.get("OPEN_DACHS_SERIAL_PORT", "/dev/ttyUSB0"))
+    parser.add_argument("--serial-port", type=serial_port_argument, default=os.environ.get("OPEN_DACHS_SERIAL_PORT", "/dev/ttyUSB0"),
+                        help="Gerätepfad oder experimentell socket://HOST:PORT (Netzwerk-Brücke)")
     parser.add_argument(
         "--serial-socket",
         default=os.environ.get("OPEN_DACHS_SERIAL_SOCKET", DEFAULT_SERIAL_WORKER_SOCKET),

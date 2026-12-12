@@ -62,7 +62,7 @@ COMMIT = re.compile(r"^[a-f0-9]{40}$")
 REQUEST_ID = re.compile(r"^[a-f0-9]{32}$")
 DEPENDENCIES = hashlib.sha256(b"pyserial>=3.5\nreportlab>=4.2\n").hexdigest()
 DB_SCHEMA = 1
-HELPER_VERSION = (1, 1, 0)
+HELPER_VERSION = (1, 2, 0)
 AUTO_MIN_AGE = dt.timedelta(hours=48)
 MAX_WHEEL = 128 * 1024 * 1024
 RESERVE_BYTES = 1024 * 1024 * 1024
@@ -73,6 +73,7 @@ MUTABLE_FILES = (
     "controller_clock_sync_state.json", "runtime_auto_reset.json", "runtime_auto_reset_state.json",
     "update-settings.json", "update-state.json", "diagnosis_250h_cache.json",
     "dashboard-cleanup-v1.done", "phase6_verify.json", "servicecodes_de.properties",
+    "serial_reconnect_state.json",
 )
 MUTABLE_DIRS = ("secrets", "backup-archive", "restore-preimages", "phase6-verify")
 
@@ -584,19 +585,57 @@ def snapshot_mutable(request_id):
     return root
 
 
+SERIAL_DEVICE = re.compile(r"/dev/(?:tty(?:USB|ACM|S)[0-9]+|serial/by-id/[A-Za-z0-9._:+-]+)")
+SERIAL_SOCKET = re.compile(r"socket://(?:\[([0-9A-Fa-f:.]{2,45})\]|([A-Za-z0-9.-]{1,253})):([1-9][0-9]{0,4})")
+SERIAL_HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def serial_port_kind(value, allow_routable=False):
+    """Mirror of open_dachs_manager.serial_port for the canonical stored form.
+
+    Returns "device" or "socket"; raises Failure otherwise.  Names are only
+    checked syntactically here (the worker re-checks every resolved address).
+    """
+    if SERIAL_DEVICE.fullmatch(value):
+        return "device"
+    match = SERIAL_SOCKET.fullmatch(value)
+    if not match or int(match.group(3)) > 65535:
+        raise Failure("serial-config-invalid")
+    bracketed, name, _port = match.groups()
+    try:
+        if bracketed is not None:
+            address = ipaddress.IPv6Address(bracketed)
+        else:
+            address = ipaddress.IPv4Address(name)
+    except ValueError:
+        address = None
+    if address is None:
+        labels = (name or "").split(".")
+        if bracketed is not None or name != name.lower() or name.endswith(".") or not all(SERIAL_HOST_LABEL.fullmatch(item) for item in labels) or labels[-1].isdigit():
+            raise Failure("serial-config-invalid")
+        return "socket"
+    mapped = getattr(address, "ipv4_mapped", None) or address
+    if str(address) != (bracketed if bracketed is not None else name) or mapped.is_unspecified or mapped.is_multicast:
+        raise Failure("serial-config-invalid")
+    if mapped.is_global and not allow_routable:
+        raise Failure("serial-config-invalid")
+    return "socket"
+
+
 def configured_runtime():
     port, base, serial_port = "8084", "", "/dev/ttyUSB0"
     if not CONFIG.exists():
         return port, base, serial_port
-    for line in CONFIG.read_text("utf-8").splitlines():
+    lines = CONFIG.read_text("utf-8").splitlines()
+    allow_routable = "OPEN_DACHS_SERIAL_ALLOW_ROUTABLE_HOST=1" in lines
+    for line in lines:
         key, sep, value = line.partition("=")
         if sep and key == "OPEN_DACHS_WEB_PORT" and value.isdigit() and 1 <= int(value) <= 65535:
             port = value
         if sep and key == "OPEN_DACHS_BASE_PATH" and re.fullmatch(r"(?:/[A-Za-z0-9._~/-]+)?", value):
             base = value.rstrip("/")
         if sep and key == "OPEN_DACHS_SERIAL_PORT":
-            if not re.fullmatch(r"/dev/(?:tty(?:USB|ACM|S)[0-9]+|serial/by-id/[A-Za-z0-9._:+-]+)", value):
-                raise Failure("serial-config-invalid")
+            serial_port_kind(value, allow_routable)
             serial_port = value
     return port, base, serial_port
 
@@ -620,6 +659,10 @@ def configured_health_host():
 
 
 def verify_serial_owner(serial_port):
+    if serial_port_kind(serial_port, True) == "socket":
+        # Network bridge: there is no local device node to own; the worker
+        # unit being active (checked by the caller) is the only local proof.
+        return
     if not os.path.exists(serial_port):
         raise Failure("serial-device-missing")
     real_port = os.path.realpath(serial_port)

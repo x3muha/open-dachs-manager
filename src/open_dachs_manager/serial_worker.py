@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import suppress
+import logging
 import json
 import math
 import select
@@ -20,15 +21,47 @@ import queue
 import signal
 import socket
 import stat
+import sys
 import threading
 import time
 from typing import Callable
 
 from .auth import deauthenticate, validate_deauthentication
-from .transport import BlockResult, Frame, Response, SerialSession, TransportError
+from .serial_port import parse_serial_port, serial_port_argument
+from .serial_reconnect import (
+    DEFAULT_MAX_PER_DAY, RECONNECT_MAX_ENV, ReconnectBudget, reconnect_limit_argument,
+)
+from .serial_recover import usb_reset_adapter, usb_reset_enabled, wait_for_device_node
+from .transport import (
+    BlockResult, ConnectionLostDuringOperation, Frame, Response, SerialSession, TransportError,
+)
 
 
+LOG = logging.getLogger("open_dachs_manager.serial_worker")
 DEFAULT_SERIAL_WORKER_SOCKET = "/run/open-dachs-manager/serial.sock"
+DEFAULT_STATE_DIR = "/var/lib/open-dachs-manager"
+# Network bridge only.  Reasons that mean "the link (or its far end) is gone"; every
+# other latch reason is a protocol-correspondence fault and stays sticky.
+LINK_LOSS_REASONS = {"read_failed", "write_failed"}
+LINK_TIMEOUT_REASONS = {"ack_timeout", "data_timeout", "partial_write"}
+GERMAN_ERROR_PREFIXES = ("Verbindung ", "Netzwerkverbindung ")  # operator-facing texts below, shown as is
+RECONNECT_BACKOFF_SECONDS = (2.0, 5.0, 10.0)
+# Long silence after a re-connect: the far end may still deliver the late reply
+# of the aborted request.  Everything arriving in this window is discarded.
+RECONNECT_QUIET_SECONDS = 2.0
+RECONNECT_QUIET_MAX_SECONDS = 6.0
+MSG_LINK_LOST = "Verbindung zum seriellen Anschluss verloren; automatische Wiederverbindung wird versucht"
+MSG_LINK_RECOVERED = "Verbindung zum seriellen Anschluss verloren; wiederverbunden, der Vorgang war rein lesend"
+MSG_RECOVERED = ("Verbindung während des Vorgangs verloren; wiederverbunden, aktueller Reglerzustand gelesen; "
+                 "die Handlung wurde NICHT wiederholt – Ergebnis anhand des Zustands prüfen")
+MSG_WRITE_LOST = ("Verbindung während Schreib-/Authentisierungsvorgang verloren – Ausgang unklar, "
+                  "manueller Eingriff nötig")
+MSG_EXHAUSTED = ("Verbindung zum seriellen Anschluss {limit}× in 24 h verloren – automatische "
+                 "Wiederverbindung gesperrt, manuelle Prüfung/Worker-Neustart nötig")
+MSG_STATE = ("Verbindung zum seriellen Anschluss verloren – automatische Wiederverbindung nicht "
+             "möglich (Zustandsdatei unlesbar), manuelle Prüfung/Worker-Neustart nötig")
+MSG_FAILED = ("Verbindung zum seriellen Anschluss verloren, Wiederverbindung nach {attempts} Versuchen "
+              "fehlgeschlagen – manuelle Prüfung/Worker-Neustart nötig")
 PROTOCOL_VERSION = 1
 MAX_MESSAGE_BYTES = 128 * 1024
 
@@ -195,6 +228,8 @@ class SerialWorkerSession:
             error_type = str(response.get("error_type") or "RuntimeError")
             if error_type == "ValueError":
                 raise ValueError(error)
+            if error_type == "ConnectionLostDuringOperation":
+                raise ConnectionLostDuringOperation(error, response.get("recovery"))
             if error_type == "TransportError":
                 raise TransportError(error)
             raise RuntimeError(f"serial worker: {error}")
@@ -249,14 +284,39 @@ class SerialWorkerServer:
     def __init__(self, socket_path: str | Path, port: str, baud: int = 19200,
                  read_timeout: float = 0.02, queue_size: int = 128,
                  client_idle_timeout: float = 30.0,
-                 session_factory: Callable[[], SerialSession] | None = None):
+                 session_factory: Callable[[], SerialSession] | None = None,
+                 reconnect_max_per_day: int = 0, state_dir: str | Path | None = None,
+                 reconnect_backoff: tuple[float, ...] = RECONNECT_BACKOFF_SECONDS,
+                 reconnect_quiet: float = RECONNECT_QUIET_SECONDS,
+                 reconnect_quiet_max: float = RECONNECT_QUIET_MAX_SECONDS,
+                 clock: Callable[[], float] = time.time,
+                 usb_reset: Callable[[str], str] | None = None, device_pause: float = 1.0,
+                 node_wait: float = 10.0, snapshot_reader: Callable | None = None):
         if queue_size < 1:
             raise ValueError("queue size must be at least one")
         if not math.isfinite(client_idle_timeout) or client_idle_timeout <= 0:
             raise ValueError("client idle timeout must be finite and positive")
         self.socket_path = Path(socket_path)
         self.port = str(port)
+        self.port_spec = parse_serial_port(self.port)
         self.baud = int(baud)
+        # Automatic recovery needs a place to persist its budget; without one
+        # (or with 0) a lost link latches as before.
+        self.reconnect_budget = (
+            ReconnectBudget(state_dir, reconnect_max_per_day, clock=clock)
+            if state_dir is not None and reconnect_max_per_day > 0
+            else None
+        )
+        self.reconnect_backoff = tuple(reconnect_backoff)[:3]
+        self.reconnect_quiet = float(reconnect_quiet)
+        self.reconnect_quiet_max = float(reconnect_quiet_max)
+        self.reconnects_done = 0
+        self.usb_reset = usb_reset
+        self.device_pause = float(device_pause)
+        self.node_wait = float(node_wait)
+        self.snapshot_reader = snapshot_reader
+        self._loss: dict | None = None
+        self._lease_mutating = False
         self.read_timeout = float(read_timeout)
         self.client_idle_timeout = float(client_idle_timeout)
         self.session_factory = session_factory or (
@@ -284,6 +344,11 @@ class SerialWorkerServer:
 
     def _open_physical(self) -> SerialSession:
         if self.physical_session is None or not self.physical_session.is_open:
+            if (self.port_spec.is_network or self.reconnect_budget is not None) and (
+                    self.transport_uncertain or self.cleanup_uncertain):
+                # A latched worker with the recovery automaton (or any network worker)
+                # never re-dials outside the budgeted recovery, not even for cleanup.
+                raise TransportError("Verbindung verloren; keine Wiederverbindung ohne Worker-Neustart")
             session = self.session_factory()
             self.physical_session = session.__enter__()
         return self.physical_session
@@ -300,7 +365,9 @@ class SerialWorkerServer:
             "protocol": PROTOCOL_VERSION,
             "pid": os.getpid(),
             "socket": str(self.socket_path),
-            "port": self.port,
+            "port": self.port_spec.label,
+            "transport_kind": self.port_spec.kind,
+            **self._reconnect_status(),
             "serial_open": bool(self.physical_session and self.physical_session.is_open),
             "queue_depth": self.jobs.qsize(),
             "queue_wait_ms": round(queue_wait_ms, 1),
@@ -315,6 +382,168 @@ class SerialWorkerServer:
             "refused_while_latched": self.refused_while_latched,
             "last_client_event": self.last_client_event,
         }
+
+    def _reconnect_status(self) -> dict:
+        snapshot = self.reconnect_budget.snapshot() if self.reconnect_budget is not None else None
+        return {
+            "network_reconnects_24h": snapshot["count"] if snapshot else 0,
+            "reconnect_budget_remaining": snapshot["remaining"] if snapshot else None,
+            "last_reconnect_at": snapshot["last_at"] if snapshot else None,
+            "last_reconnect_reason": snapshot["last_reason"] if snapshot else None,
+        }
+
+    def _classify_loss(self, reason: str | None, method: str, params: dict) -> None:
+        """Decide whether a first latch is a link loss that may be recovered.
+
+        Reading operation (lease never wrote/authenticated): link loss or
+        ack/data timeout/partial write.  Write/auth/cleanup involvement: link
+        loss only, and then the action is never repeated (state snapshot only).
+        Protocol-correspondence faults and write-side timeouts stay latched
+        until an operator restarts the worker.
+        """
+        if self.reconnect_budget is None or self.origin_reason is None:
+            return
+        reading = (method in {"read_block", "sync"} or (method == "request" and not params.get("payload_hex"))) \
+            and not self._lease_mutating and self._lease_password is None
+        if reason in LINK_LOSS_REASONS:
+            self._loss = {"category": "link_lost", "mutating": not reading}
+        elif reason in LINK_TIMEOUT_REASONS and reading:
+            self._loss = {"category": "timeout", "mutating": False}
+        else:
+            return
+        self.origin_reason["reconnect"] = "pending"
+        self.last_error = MSG_WRITE_LOST if self._loss["mutating"] else MSG_LINK_LOST
+
+    def _state_snapshot(self) -> dict:
+        """Read-only controller state: block 22/24, RAM 0x0ea1/0x1b5a/0x0f0e (integers only)."""
+        if self.snapshot_reader is not None:
+            return dict(self.snapshot_reader(self.physical_session))
+        # Lazy: these modules import this one.
+        from .cli_status import collect_status
+        from .mapping import PackRepository
+        from .service import DachsService
+        if getattr(self, "_snapshot_service", None) is None:
+            self._snapshot_service = DachsService(self.port, self.baud, 0.9, PackRepository(), serial_socket=None)
+        status = collect_status(self._snapshot_service, self.physical_session)
+        pick = {
+            "service_code_raw": ("service_code", "raw"),
+            "motor_status_raw": ("motor_status", "raw"),
+            "release_byte": ("run_release", "release_byte"),
+            "manual_mode": ("run_release", "manual_mode"),
+            "runtime_counter_seconds": ("runtime_counter", "counter_seconds"),
+        }
+        snapshot = {}
+        for name, (section, key) in pick.items():
+            value = (status.get(section) or {}).get(key)
+            snapshot[name] = value if type(value) is int else None
+        snapshot["complete"] = all(value is not None for value in snapshot.values())
+        return snapshot
+
+    def _reestablish_transport(self) -> bool:
+        """Fresh context: hard close, (device: pause, node wait, optional USB reset), re-open, silent window."""
+        self._close_physical_quietly()
+        for attempt, delay in enumerate(self.reconnect_backoff, 1):
+            if self.stop_event.wait(delay):
+                return False
+            try:
+                if not self.port_spec.is_network:
+                    if self.stop_event.wait(self.device_pause):
+                        return False
+                    if attempt == 1 and self.usb_reset is not None:
+                        self._try_usb_reset()
+                    if not wait_for_device_node(self.port, self.node_wait, wait=self.stop_event.wait):
+                        raise TransportError("serial device node did not (re)appear")
+                session = self.session_factory()
+                if isinstance(session, SerialSession):
+                    session.settle_quiet = self.reconnect_quiet
+                    session.settle_max = self.reconnect_quiet_max
+                self.physical_session = session.__enter__()
+            except Exception as exc:
+                LOG.warning("serial reconnect attempt %d/%d failed: %s",
+                            attempt, len(self.reconnect_backoff), exc.__class__.__name__)
+                continue
+            LOG.warning("serial line re-established (attempt %d)", attempt)
+            return True
+        return False
+
+    def _try_usb_reset(self) -> None:
+        try:
+            result = self.usb_reset(self.port)
+        except Exception:
+            result = "unavailable"
+        if result == "done":
+            LOG.warning("USB adapter reset issued (adapter only)")
+        elif result == "no_permission":
+            LOG.warning("USB-Reset nicht möglich (Rechte); weiter mit Wiederöffnen")
+        else:
+            LOG.warning("USB-Reset nicht möglich (Gerät/Sysfs nicht gefunden); weiter mit Wiederöffnen")
+
+    def _close_physical_quietly(self) -> None:
+        with suppress(Exception):
+            self._close_physical()
+        self.physical_session = None
+
+    def _recover_after_loss(self, password: str | None, *, from_cleanup: bool = False) -> dict | None:
+        """Recover from a classified link loss; NEVER repeat the interrupted action.
+
+        Budgeted per sliding 24 h (persistent, fail closed).  Read-only loss:
+        fresh connection only.  Write/auth/cleanup loss: fresh connection, the
+        registered PW4 cleanup frame exactly once, then a read-only state
+        snapshot that is handed back to the caller.  Any failing step keeps the
+        sticky latch.  Returns None if nothing was attempted.
+        """
+        loss, self._loss = self._loss, None
+        if loss is None or self.reconnect_budget is None or self.stop_event.is_set():
+            return None
+        mutating = loss["mutating"]
+        origin = self.origin_reason if self.origin_reason is not None else {}
+        recovery = {"outcome": "unknown" if mutating else "not_applicable", "reconnected": False,
+                    "privilege_cleanup": "failed" if password else "not_needed",
+                    "state_snapshot": None, "action_repeated": False, "resumed": False}
+
+        def fail(code: str, message: str) -> dict:
+            origin["reconnect"] = code
+            self.last_error = message
+            recovery["message"] = message
+            LOG.warning("serial recovery stopped (%s): %s", code, message)
+            return recovery
+
+        if self.cleanup_uncertain and not from_cleanup:
+            return fail("cleanup_uncertain", MSG_WRITE_LOST)
+        budget = self.reconnect_budget
+        if not budget.try_consume(loss["category"]):
+            usable = budget.snapshot()["usable"]
+            message = MSG_WRITE_LOST if mutating else (MSG_EXHAUSTED.format(limit=budget.max_per_day) if usable else MSG_STATE)
+            return fail("budget_exhausted" if usable else "state_unusable", message)
+        LOG.warning("serial line lost (%s%s); recovering, budget remaining %s", loss["category"],
+                    ", during write/auth/cleanup" if mutating else "", budget.snapshot()["remaining"])
+        if not self._reestablish_transport():
+            return fail("attempts_failed", MSG_WRITE_LOST if mutating else MSG_FAILED.format(attempts=len(self.reconnect_backoff)))
+        recovery["reconnected"] = True
+        if mutating:
+            if password:
+                try:
+                    deauthenticate(self.physical_session, password)
+                except Exception:
+                    return fail("cleanup_unconfirmed", MSG_WRITE_LOST)
+                recovery["privilege_cleanup"] = "confirmed"
+            try:
+                recovery["state_snapshot"] = self._state_snapshot()
+            except Exception:
+                return fail("snapshot_failed", MSG_WRITE_LOST)
+            if not recovery["state_snapshot"].get("complete") or getattr(self.physical_session, "uncertain", False):
+                return fail("snapshot_incomplete", MSG_WRITE_LOST)
+        elif getattr(self.physical_session, "uncertain", False):
+            return fail("attempts_failed", MSG_FAILED.format(attempts=len(self.reconnect_backoff)))
+        recovery["message"] = MSG_RECOVERED if mutating else MSG_LINK_RECOVERED
+        recovery["resumed"] = True
+        self.transport_uncertain = False
+        self.origin_reason = None
+        self.last_error = None
+        self.cleanup_uncertain = False
+        self.reconnects_done += 1
+        LOG.warning("serial line recovered; interrupted action was not repeated")
+        return recovery
 
     def _capture_transport_origin(self, method="cleanup", params=None):
         session = self.physical_session
@@ -347,6 +576,7 @@ class SerialWorkerServer:
                 if type(v) is int and 0 <= v <= 255
             }
         self.last_error = "serial transport latched: " + self.origin_reason["reason"]
+        self._classify_loss(reason, method, params)
 
     def _dispatch(self, method: str, params: dict, queue_wait_ms: float):
         if method == "ping":
@@ -376,6 +606,8 @@ class SerialWorkerServer:
             return session.next_packet()
         if method == "request":
             payload = bytes.fromhex(str(params.get("payload_hex") or ""))
+            if payload:
+                self._lease_mutating = True  # anything but a bare sync may change controller state
             auth = payload[:1] == b"\x7e"
             if auth:
                 if (len(payload) != 6 or not payload[1:5].isdigit()
@@ -412,6 +644,7 @@ class SerialWorkerServer:
             if (cpu, block) not in self._lease_reads:
                 raise TransportError("write requires successful read in the same lease")
             self._lease_reads.discard((cpu, block))
+            self._lease_mutating = True
             return _response_to_dict(session.write_block(
                 block, bytes.fromhex(str(params.get("payload_hex") or "")),
                 None if packet is None else int(packet), float(params.get("timeout", 0.9)), cpu))
@@ -425,16 +658,20 @@ class SerialWorkerServer:
     def _cleanup_lease(self) -> None:
         password, self._lease_password = self._lease_password, None
         self._lease_reads.clear()
+        cleanup_failed = False
         if password:
             try:
                 if self.physical_session is None:
                     raise TransportError("physical session unavailable for cleanup")
                 deauthenticate(self.physical_session, password)
             except Exception:
+                cleanup_failed = True
                 self.cleanup_uncertain = True
                 if self.origin_reason is None:
                     self.last_error = "MSR2 cleanup unconfirmed; operator recovery required"
         self._capture_transport_origin()
+        if cleanup_failed and self._loss is not None:
+            self._recover_after_loss(password, from_cleanup=True)
 
     @staticmethod
     def _peer_present(connection) -> bool:
@@ -444,6 +681,8 @@ class SerialWorkerServer:
 
     def _serve_client(self, accepted_at: float, connection: socket.socket) -> None:
         self._lease_exchange_start = getattr(self.physical_session, "exchange_index", 0)
+        self._lease_mutating = False
+        self._loss = None
         queue_wait_ms = (time.monotonic() - accepted_at) * 1000.0
         connection.settimeout(self.client_idle_timeout)
         # Once started, a lease drains even after SIGTERM; queued leases do not.
@@ -496,15 +735,28 @@ class SerialWorkerServer:
                     # Do not interpolate arbitrary request/adapter exception
                     # text: either can contain credential frames.
                     self._capture_transport_origin(method, params)
+                    recovery = self._recover_after_loss(self._lease_password)
+                    if recovery is not None:
+                        # The registered cleanup frame was used (or deliberately not);
+                        # the action is never replayed and the lease is over.
+                        self._lease_password = None
+                        self._lease_reads.clear()
                     if isinstance(exc, OSError):
                         self.last_client_event = "client disconnected"
-                    elif self.origin_reason is None and not self.cleanup_uncertain:
+                    elif recovery is None and self.origin_reason is None and not self.cleanup_uncertain:
                         self.last_error = "worker request failed: " + exc.__class__.__name__
                     self._cleanup_lease()
+                    detail = self.last_error or "client disconnected"
+                    reply = {"id": request_id, "ok": False, "error_type": exc.__class__.__name__,
+                             "error": detail if detail.startswith(GERMAN_ERROR_PREFIXES)
+                             else detail + "; operation/cleanup may be uncertain"}
+                    if recovery is not None:
+                        reply["recovery"] = recovery
+                        reply["error"] = recovery["message"]
+                        if recovery["outcome"] == "unknown":
+                            reply["error_type"] = "ConnectionLostDuringOperation"
                     try:
-                        self._send(stream, {"id": request_id, "ok": False,
-                                            "error_type": exc.__class__.__name__,
-                                            "error": (self.last_error or "client disconnected") + "; operation/cleanup may be uncertain"})
+                        self._send(stream, reply)
                     except OSError:
                         pass
                     return
@@ -624,9 +876,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Queued single-owner Dachs MSR2 serial worker",
     )
     parser.add_argument("--socket", default=os.environ.get("OPEN_DACHS_SERIAL_SOCKET", DEFAULT_SERIAL_WORKER_SOCKET))
-    parser.add_argument("--port", default=os.environ.get("OPEN_DACHS_SERIAL_PORT", "/dev/ttyUSB0"))
+    parser.add_argument("--port", type=serial_port_argument, default=os.environ.get("OPEN_DACHS_SERIAL_PORT", "/dev/ttyUSB0"),
+                        help="Gerätepfad oder experimentell socket://HOST:PORT einer Netzwerk-Brücke")
     parser.add_argument("--baud", type=int, default=int(os.environ.get("OPEN_DACHS_BAUD", "19200")))
     parser.add_argument("--read-timeout", type=float, default=0.02)
+    parser.add_argument("--state-dir", default=os.environ.get("OPEN_DACHS_WEB_DATA_DIR", DEFAULT_STATE_DIR),
+                        help="Datenverzeichnis für den Wiederverbindungs-Zähler")
+    parser.add_argument("--reconnect-max-per-day", type=reconnect_limit_argument,
+                        default=os.environ.get(RECONNECT_MAX_ENV, str(DEFAULT_MAX_PER_DAY)),
+                        help="Verbindungsverluste pro 24 h mit automatischer Wiederherstellung (0 = aus, höchstens 10)")
     parser.add_argument("--queue-size", type=int, default=128)
     parser.add_argument("--client-idle-timeout", type=float, default=30.0)
     return parser
@@ -634,6 +892,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     server = SerialWorkerServer(
         args.socket,
         args.port,
@@ -641,15 +900,36 @@ def main(argv: list[str] | None = None) -> int:
         args.read_timeout,
         args.queue_size,
         args.client_idle_timeout,
+        reconnect_max_per_day=args.reconnect_max_per_day,
+        state_dir=args.state_dir,
+        usb_reset=usb_reset_adapter if usb_reset_enabled() and not parse_serial_port(args.port).is_network else None,
     )
+    if server.reconnect_budget is not None and not server.reconnect_budget.usable():
+        print("Open Dachs Serialworker: Wiederverbindungs-Zähler nicht nutzbar (Zustandsdatei unlesbar oder "
+              "Verzeichnis nicht beschreibbar); ein Verbindungsverlust bleibt gesperrt", file=sys.stderr, flush=True)
 
     def stop_worker(_signum, _frame):
         server.stop()
 
     signal.signal(signal.SIGTERM, stop_worker)
     signal.signal(signal.SIGINT, stop_worker)
-    print(f"Open Dachs Serialworker: {args.socket} -> {args.port} @ {args.baud}", flush=True)
-    server.serve_forever()
+    if server.reconnect_budget is not None:
+        print(f"Open Dachs Serialworker: automatische Wiederherstellung nach Verbindungsverlust, "
+              f"höchstens {args.reconnect_max_per_day} Verluste je 24 h", flush=True)
+    if server.port_spec.is_network:
+        # Framing (19200 8N1) is configured on the bridge, not by this process.
+        print(f"Open Dachs Serialworker: {args.socket} -> {args.port} (Netzwerk-Brücke, experimentell; Baudrate liegt auf der Brücke)", flush=True)
+    else:
+        print(f"Open Dachs Serialworker: {args.socket} -> {args.port} @ {args.baud}", flush=True)
+    try:
+        server.serve_forever()
+    except TransportError as exc:
+        if not server.port_spec.is_network:
+            raise
+        # A bridge that is unreachable at start is an operator matter, not a crash dump;
+        # systemd restarts the unit (Restart=on-failure).
+        print(f"Open Dachs Serialworker: Netzwerk-Brücke nicht nutzbar: {exc}", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 

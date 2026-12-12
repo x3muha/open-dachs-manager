@@ -24,6 +24,7 @@ from .cli_status import (
 )
 from .mapping import PackRepository, WriteAllowlist, default_allowlist_path, is_reserved_key
 from .network_protection import NETWORK_PROTECTION_BLOCKS, NETWORK_PROTECTION_CPUS
+from .serial_port import SerialPortError, parse_serial_port, resolve_bridge_addresses, serial_port_argument
 from .serial_worker import DEFAULT_SERIAL_WORKER_SOCKET, SerialWorkerSession
 from .service import DachsService, validate_generic_write_payload, write_json_atomic
 from .transport import ProtocolError, TransportError, serial, validate_block
@@ -82,7 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--port", default="/dev/ttyUSB0")
+    parser.add_argument("--port", type=serial_port_argument, default="/dev/ttyUSB0",
+                        help="Gerätepfad oder experimentell socket://HOST:PORT (Netzwerk-Brücke)")
     parser.add_argument("--baud", type=int, default=19200)
     parser.add_argument("--timeout", type=float, default=0.9, help="serial response timeout in seconds")
     parser.add_argument(
@@ -244,6 +246,18 @@ def _run(args) -> int:
                     worker_status = worker.ping()
             except Exception as exc:
                 worker_error = str(exc)
+        port_spec = parse_serial_port(args.port)
+        port_exists: bool | None
+        if port_spec.is_network:
+            # Never connect from here: the worker is the only client of the bridge.
+            try:
+                resolve_bridge_addresses(port_spec)
+                port_exists = True
+            except SerialPortError as exc:
+                port_exists = False
+                worker_error = worker_error or f"Netzwerk-Anschluss nicht nutzbar: {exc}"
+        else:
+            port_exists = Path(args.port).exists()
         diagnostics = {
             "version": __version__,
             "package_root": str(Path(__file__).resolve().parent),
@@ -256,7 +270,8 @@ def _run(args) -> int:
             "mapped_keys": len(pack.keys()),
             "pyserial": serial is not None,
             "serial": args.port,
-            "serial_exists": Path(args.port).exists(),
+            "serial_exists": port_exists,
+            "serial_transport_kind": port_spec.kind,
             "transport": "direct" if args.direct_serial else "serial-worker",
             "serial_socket": serial_socket,
             "serial_worker": worker_status,
@@ -272,6 +287,8 @@ def _run(args) -> int:
             print(f"blocks={diagnostics['mapped_blocks']} addressable={diagnostics['addressable_blocks']} non-addressable={diagnostics['non_addressable_blocks']}")
             print(f"keys={diagnostics['mapped_keys']} pyserial={diagnostics['pyserial']}")
             print(f"transport={diagnostics['transport']} serial={args.port} exists={diagnostics['serial_exists']} baud={args.baud}")
+            if port_spec.is_network:
+                print("Netzwerk-Brücke (experimentell): Adresse nur geprüft, keine Verbindung aufgebaut; Baudrate liegt auf der Brücke")
             if serial_socket:
                 state = "ok" if worker_status else f"ERROR {worker_error}"
                 print(f"serial-worker={serial_socket} {state}")

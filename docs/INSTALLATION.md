@@ -56,7 +56,8 @@ Python-Vorbereitung ist nicht erforderlich.
 Verfügbare Optionen:
 
 ```text
---serial-port PFAD  serielles Gerät ausdrücklich wählen
+--serial-port PFAD  serielles Gerät ausdrücklich wählen (experimentell auch
+                    socket://HOST:PORT, siehe unten)
 --web-host ADRESSE  Bind-Adresse, Standard 0.0.0.0
 --web-port PORT     HTTP-Port, Standard 8084
 --base-path PFAD    URL-Präfix, zum Beispiel /dachs
@@ -239,3 +240,37 @@ Helfer, die systemd-path/service-Units und den öffentlichen Release-Schlüssel.
 Der Webdienst behält NoNewPrivileges=true und schreibt nur verifizierte
 Staging-Dateien sowie die atomare Anfrage. Vor dem ersten öffentlichen Tag muss
 das GitHub-Secret ODM_RELEASE_SIGNING_KEY exakt zum gepinnten Schlüssel gehören.
+
+## Netzwerk-Serial statt USB-Gerät (experimentell)
+
+Statt `/dev/ttyUSB0` kann der Port eine Netzwerk-Brücke sein. Das ist
+**experimentell und nicht mit echter Hardware geprüft** (siehe
+[Betrieb](OPERATIONS.md#netzwerk-serial-experimentell) und
+[Sicherheitsmodell](SAFETY.md#netzwerk-serial-experimentell)):
+
+```bash
+sudo ./install.sh --serial-port socket://192.0.2.10:2323
+# oder
+sudo ODM_SERIAL_PORT=socket://192.0.2.10:2323 ./install.sh
+```
+
+Der Installer prüft den Wert mit derselben Regel wie das Produkt
+(`serial_port.py`): nur `socket://HOST:PORT`, Port Pflicht, keine Anmeldedaten,
+kein Pfad, keine Optionen, nur private, lokale oder verbindungslokale Ziele.
+Ein öffentlich routbares Ziel wird abgelehnt, es sei denn, der Aufruf setzt
+ausdrücklich `OPEN_DACHS_SERIAL_ALLOW_ROUTABLE_HOST=1` (wird dann in die
+Umgebungsdatei übernommen; dringend abzuraten, siehe Sicherheitsmodell). Bei
+einer URL überspringt der Installer die Geräteerkennung, die Gerätegruppen und
+die Prüfung auf ein belegtes Gerät und startet den Worker, der sich beim Start
+mit der Brücke verbinden muss (ist sie nicht erreichbar, endet der Dienst und
+systemd startet ihn neu). Hostnamen werden erst beim Verbindungsaufbau
+aufgelöst und jede aufgelöste Adresse wird gegen dieselbe Regel geprüft.
+
+Der signierte Aktualisierer kennt die URL-Form seit dem Hilfsprogramm 1.2.0:
+Für eine URL entfällt dort die Prüfung des Gerätebesitzers (es gibt kein
+Gerät); alles andere bleibt gleich.
+
+Der Serialworker schreibt zusätzlich einen kleinen Zähler nach
+`/var/lib/open-dachs-manager/serial_reconnect_state.json` (nur Zeitstempel und
+Ereignisart); dafür ist dieses Verzeichnis in seiner Dienstdatei beschreibbar
+eingetragen.

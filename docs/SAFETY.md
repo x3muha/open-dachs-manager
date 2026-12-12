@@ -346,6 +346,99 @@ Neuberechnung ersetzt niemals das letzte gültige Ergebnis. Fehlende Daten und
 nicht belegbare Fehlstarts werden sichtbar als Einschränkung geführt und nicht
 zu vermeintlichen Messwerten ergänzt.
 
+## Netzwerk-Serial (experimentell)
+
+Ein optionaler Port `socket://HOST:PORT` lässt den Serialworker eine
+Serial-zu-TCP-Brücke wie einen seriellen Anschluss benutzen. **Experimentell
+und nicht mit echter Hardware validiert.** Sicherheitsfolgen:
+
+- Die Brücke ist **weder angemeldet noch verschlüsselt**. Wer das Netz
+  mitlesen oder sich mit der Brücke verbinden kann, sieht und steuert die
+  Heizungsanlage. Die PW4-Anmeldung läuft im **Klartext** über diese Strecke.
+  Nur in einem eigenen, abgeschotteten Netz (eigenes VLAN, Firewall) betreiben;
+  niemals ins Internet routen oder weiterleiten.
+- Erlaubt sind nur Loopback-, private, verbindungslokale und sonstige nicht
+  öffentliche Ziele. Öffentlich routbare Ziele verlangen
+  `OPEN_DACHS_SERIAL_ALLOW_ROUTABLE_HOST=1` und werden nicht empfohlen. Hostnamen
+  werden bei jedem Verbindungsaufbau aufgelöst, **jede** Adresse wird geprüft
+  (Schutz vor DNS-Rebinding), verbunden wird nur zu einer geprüften Adresse.
+- Nur ein Schema ist zulässig (`socket://`); alles, was pyserial sonst als URL
+  kennt (`loop://`, `spy://`, `alt://`, `file://`, `rfc2217://`, `hwgrep://`,
+  `cp2110://`), sowie Anmeldedaten, Pfade, Optionen und Steuerzeichen werden
+  abgelehnt, bevor etwas geöffnet wird.
+- Der Worker bleibt der **einzige** Client der Brücke. Ein zweiter Client würde
+  Telegramme vermischen; das wird als unklare Zuordnung dauerhaft gesperrt.
+- Der Sicherheitsvertrag bleibt: Lesen → Prüfen → Anmelden → Schreiben →
+  Rücklesen; bei unklarer Zuordnung gilt die dauerhafte Sperre; kein stilles
+  Wiederholen eines Schreibvorgangs.
+- Nach dem Verbinden verwirft der Worker alles, was die Brücke aus ihrem Puffer
+  liefert (Beruhigungsfenster), weil dort alte Zeichen liegen können.
+- Beispielkonfigurationen der Brücke in der Betriebsdokumentation sind
+  „Beispiel, nicht verifiziert“. Signalpolarität, optische Ausrichtung und
+  Antwortverhalten am echten MSR2 sind offen.
+
+## Wiederherstellung nach Verbindungsverlust
+
+Bisher galt ausnahmslos: unklare Zuordnung → Sperre ohne automatisches
+Aufheben. Dies hat der Betreiber für zwei eng begrenzte Fälle bewusst
+gelockert. Alles andere bleibt dauerhaft gesperrt. Das Verhalten ist mit
+Software-Testgegenstellen geprüft, **nicht** an echter Hardware, und ändert das
+Verhalten bestehender USB-Anlagen; es braucht eine Beobachtungsphase und lässt
+sich mit `OPEN_DACHS_SERIAL_RECONNECT_MAX_PER_DAY=0` ganz abschalten (dann
+gilt wieder das alte rein dauerhafte Verhalten).
+
+| Auslöser (erste Ursache der Sperre) | rein lesende Operation | Schreiben, Anmelden, Abmelden, RAM-Anfrage, offene Anmeldung im Lease |
+|---|---|---|
+| `read_failed`, `write_failed` (Verbindung/Gerät weg) | wiederverbinden | wiederverbinden, **nichts wiederholen**, Zustand lesen, Fehler mit Befund |
+| `ack_timeout`, `data_timeout`, `partial_write` | wiederverbinden | **bleibt gesperrt** |
+| `noise`, `bad_crc`, `unexpected_ack`, `negative_ack`, `partial_ack`, `unsolicited_data`, `duplicate_device_seq`, `pending_input`, `trailing_input`, `sync_not_positive`, `ack_write_failed` | bleibt gesperrt | bleibt gesperrt |
+| Budget leer (mehr als 3 Verluste in 24 h), Zustandsdatei unlesbar/nicht schreibbar | bleibt gesperrt | bleibt gesperrt, Meldung „Ausgang unklar“ |
+
+Warum eine Ausnahme vertretbar ist und wo ihre Grenzen liegen:
+
+- **Nur Verbindungsverlust.** Protokollfehler (Rauschen, falsche CRC,
+  unerwartete Antworten, doppelte Sequenznummer, anstehende Eingaben …) zeigen,
+  dass die Zuordnung von Anfrage und Antwort unklar sein kann; sie heben sich
+  nie automatisch auf. Ein Verbindungsverlust ist dagegen ein klarer Schnitt:
+  die alte Verbindung wird verworfen.
+- **Frischer Zustand.** Wiederherstellung heißt: alte Verbindung hart schließen,
+  neu öffnen (Netzwerk: Richtlinie und Namensauflösung erneut prüfen; USB:
+  Pause, Puffer verwerfen, Gerätepfad abwarten, optional Adapter-Reset), eine
+  lange Stille abwarten und dabei **alles** verwerfen (eine späte Antwort der
+  abgebrochenen Anfrage darf nichts treffen), Paketzähler und Sequenzgedächtnis
+  verwerfen. Der erste Austausch danach ist ein ganz normaler Austausch; scheitert
+  er, zählt das als neuer Verlust.
+- **Nie wiederholen.** Es gibt kein zweites Schreib-Telegramm, keine neue
+  Anmeldung und keinen neu angelegten Lease. Der unterbrochene Client erhält
+  einen Fehler (`ConnectionLostDuringOperation`, `action_repeated=false`) und
+  muss bewusst neu anstoßen (im Web mit neuer Vorschau/neuem Token).
+- **Rechte-Abbau ist kein Datenschreiben.** War im verlorenen Lease eine
+  Anmeldung registriert, wird genau dieser Abmelde-Rahmen einmal gesendet und
+  streng geprüft. Gelingt das nicht, bleibt der Worker gesperrt
+  (`cleanup_uncertain`).
+- **Die Zustandsaufnahme ist kein Erfolgsbeweis.** Danach liest der Worker
+  rein lesend Block 22 und 24, RAM `0x0ea1`, `0x1b5a` und den Zähler `0x0f0e`
+  (die vorhandenen, geprüften Lesepfade). Das Ergebnis geht – nur als ganze Zahlen –
+  an den Aufrufer; `outcome` bleibt `unknown`, denn der Befund beweist nicht,
+  ob der Schreibbefehl angekommen ist. Entscheidet der Bediener, die Handlung
+  zu wiederholen, ist das eine neue, bewusste Handlung mit neuer Vorschau.
+  Gelingen Abmeldung (falls nötig) und vollständige Zustandsaufnahme, setzt
+  der Worker den Betrieb fort; scheitert ein Schritt oder tritt dabei erneut
+  ein Verlust auf, bleibt die Sperre bestehen (keine Schleife).
+- **Begrenztes Budget.** Höchstens 3 Verlustereignisse je gleitenden 24 Stunden
+  (nicht je Kalendertag); ein Ereignis kostet genau eine Einheit, auch wenn bis
+  zu drei Verbindungsversuche folgen. Das Budget wird in
+  `serial_reconnect_state.json` gespeichert (Zeitstempel und Ereignisart, keine
+  Adressen, Nutzdaten oder Passwörter, Modus 0600, atomar geschrieben), damit
+  eine Neustartschleife es nicht umgeht. Ist der Zustand unlesbar oder nicht
+  schreibbar, gilt das Budget als erschöpft (sicher geschlossen).
+- **Der USB-Reset (optional, Standard aus)** betrifft nur den USB-Adapter,
+  nie den Regler, ohne Shell, ohne `unbind`, ohne Hilfsprogramm; ohne Rechte
+  läuft die Wiederherstellung mit Stufe 1 weiter.
+- Wirkung auf die Anlage: Ein Wiederverbinden verändert nichts am Regler. Offen
+  ist, wie der echte MSR2 auf eine abgebrochene Austausch-Sequenz reagiert;
+  das ist nur mit Testgegenstellen geprüft.
+
 ## Webzugriff
 
 Der eingebaute Webserver liefert HTTP und kein TLS. Er gehört in ein
@@ -468,7 +561,7 @@ hat, nicht dass sie im Zielpostfach zugestellt wurde.
 
 ## Reifegrad
 
-Version 1.9.0 wird ohne Garantie bereitgestellt; sie wurde an einer Referenzanlage
+Version 1.10.0b1 wird ohne Garantie bereitgestellt; sie wurde an einer Referenzanlage
 praktisch erprobt, ist aber keine Sicherheitszertifizierung. Gerätevarianten und Packstände können abweichen.
 Leseergebnisse und Feldlagen am tatsächlichen Zielgerät verifizieren, bevor
 Schreibvorgänge freigegeben werden.

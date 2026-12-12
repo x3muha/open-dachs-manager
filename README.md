@@ -1,9 +1,9 @@
-# Open Dachs Manager · V3 1.9.0
+# Open Dachs Manager · V3 1.10.0b1
 
 Lokale Bedienung, Überwachung und Wartungsdokumentation für Dachs-Anlagen mit
 MSR2-Regler – über die optische serielle Schnittstelle und ohne Cloud-Zwang.
 
-> **Projektstatus: Version 1.9.0.** Lesen, Dekodieren, der zentrale Serialworker mit
+> **Projektstatus: Version 1.10.0b1.** Lesen, Dekodieren, der zentrale Serialworker mit
 > Fehlerlatch, Ein/Aus, Entstören und der automatische Zähler-Reset wurden an einer
 > Referenzanlage praktisch erprobt; andere Anlagen, Firmware- und Packstände sind nicht
 > validiert. Ein echter Schreibvorgang erfordert immer die ausdrückliche Schreibfreigabe,
@@ -231,6 +231,36 @@ und TUI gleichzeitig laufen, ohne dass sich serielle Telegramme überlagern.
 Die technische Struktur der Telegramme, CRC, CPU-Zieladressen sowie Lese- und
 Schreibsequenzen sind in der eigenständigen
 [MSR2-Protokollanalyse](docs/PROTOKOLL.md) dokumentiert.
+
+## Netzwerk-Serial (experimentell, nicht mit echter Hardware geprüft)
+
+Statt eines lokalen USB-Geräts kann der Serialworker optional eine
+Serial-zu-TCP-Brücke (WLAN oder Ethernet) als „ganz normalen seriellen
+Anschluss“ nutzen: `OPEN_DACHS_SERIAL_PORT=socket://192.0.2.10:2323` (nur
+dieses Schema; Hostname oder IP-Adresse, Port Pflicht; erlaubt sind nur
+Ziele im eigenen Netz, siehe [Sicherheitsmodell](docs/SAFETY.md)). Die Voreinstellung
+bleibt der lokale Gerätepfad; ohne diese Einstellung ändert sich nichts.
+
+Wichtig vorab: Dieser Weg wurde ausschließlich gegen Software-Testgegenstellen
+auf der Loopback-Schnittstelle geprüft, **nicht** an einer echten Brücke und
+nicht an einem echten MSR2. Signalpolarität, optische Ausrichtung und das
+Antwortverhalten eines bestimmten Lesekopfs sind offen. Die Brücke ist weder
+angemeldet noch verschlüsselt; die PW4-Anmeldung läuft im Klartext über diese
+Strecke. Nur in einem eigenen, abgeschotteten Netz betreiben, nie ins Internet
+routen, und nur der Serialworker darf sich mit der Brücke verbinden.
+Einzelheiten: [Betrieb](docs/OPERATIONS.md#netzwerk-serial-experimentell) und
+[Sicherheitsmodell](docs/SAFETY.md#netzwerk-serial-experimentell).
+Schritt für Schritt mit einem WLAN-IR-Lesekopf (Tasmota):
+[Kurzanleitung WLAN-Lesekopf](docs/WLAN-LESEKOPF.md).
+
+Neu und für **alle** Anschlussarten (auch USB) wirksam: Nach einem Verlust der
+Verbindung stellt der Worker unter engen Bedingungen den Anschluss selbst
+wieder her – höchstens dreimal je gleitenden 24 Stunden, nie durch
+Wiederholen einer Handlung (siehe
+[Wiederherstellung nach Verbindungsverlust](docs/SAFETY.md#wiederherstellung-nach-verbindungsverlust)).
+`OPEN_DACHS_SERIAL_RECONNECT_MAX_PER_DAY=0` stellt das alte, rein dauerhafte
+Sperrverhalten wieder her. Das Verhalten ist nur mit Software-Testgegenstellen
+geprüft.
 
 ## Benötigter Lesekopf
 

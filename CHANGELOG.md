@@ -1,5 +1,21 @@
 # Änderungsverlauf
 
+## V3 1.10.0b1 - 2026-12-12 (Testversion)
+
+Testversion für den Anschluss über eine Netzwerk-Brücke. Sie wird nicht automatisch angeboten; eine installierte Testversion pausiert die automatische Aktualisierung, bis sie von Hand ersetzt wird.
+
+Netzwerk-Serial (experimentell)
+
+- Der Serialworker kann statt eines USB-Geräts eine Serial-zu-TCP-Brücke nutzen, zum Beispiel einen WLAN-IR-Lesekopf mit Tasmota: `OPEN_DACHS_SERIAL_PORT=socket://HOST:PORT` oder `install.sh --serial-port socket://HOST:PORT`. Erlaubt sind nur `socket://`-Ziele im eigenen Netz; Hostnamen werden bei jedem Verbindungsaufbau neu aufgelöst und geprüft. Nach dem Verbinden werden alte Bytes der Brücke verworfen.
+- Nur gegen Software-Testgegenstellen geprüft, nicht an echter Brücke oder echtem MSR2. Die Brücke ist unverschlüsselt und ohne Anmeldung; nur im eigenen, abgeschotteten Netz betreiben. Kurzanleitung: `docs/WLAN-LESEKOPF.md`.
+
+Wiederherstellung nach Verbindungsverlust
+
+- Für Netzwerk und USB: Nach einem Verbindungsverlust stellt der Worker die Verbindung höchstens dreimal je gleitenden 24 Stunden selbst wieder her; danach bleibt er gesperrt und meldet das verständlich. Der Zähler übersteht Neustarts. `OPEN_DACHS_SERIAL_RECONNECT_MAX_PER_DAY=0` stellt das alte Verhalten wieder her.
+- USB: vorher Port schließen, Puffer verwerfen, neu öffnen; ein echter USB-Reset des Adapters ist optional (`OPEN_DACHS_SERIAL_USB_RESET=1`, braucht eigene Geräterechte).
+- Reißt die Verbindung während Anmeldung, Schreiben oder Abmeldung ab, verbindet der Worker neu, meldet sich einmal ab und liest den Zustand. Die Handlung wird nie wiederholt; der Aufrufer erhält „Ausgang unklar“ mit dem gelesenen Zustand. Gestörte Telegramme, doppelte Sequenzen und unerwartete Daten bleiben dauerhafte Sperren.
+- Hilfsprogramm 1.2.0: kennt die `socket://`-Form und sichert `serial_reconnect_state.json` mit.
+
 ## V3 1.9.0 - 2026-12-09
 
 Serielle Zuverlässigkeit

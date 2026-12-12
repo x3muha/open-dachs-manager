@@ -289,6 +289,172 @@ Die Warteschlange schützt vollständige Sitzungen. Ein großes Backup oder ein
 Wartungssnapshot verzögert deshalb kurze Leseaufträge, aber kein serielles
 Telegramm wird mit einem anderen Auftrag vermischt.
 
+## Netzwerk-Serial (experimentell)
+
+> **Experimentell, nicht mit echter Hardware validiert.** Verifiziert wurde nur
+> gegen eine Software-Testgegenstelle auf 127.0.0.1 (echte Sockets, MSR2-Telegramme,
+> eingespeiste Fehler). Offen sind Signalpolarität, optische Ausrichtung und das
+> Antwortverhalten eines bestimmten Lesekopfs an einem echten MSR2.
+
+Der Port in `OPEN_DACHS_SERIAL_PORT` (und `--port`/`--serial-port`) darf statt
+eines Gerätepfads `socket://HOST:PORT` sein. Der Worker öffnet ihn über
+`serial.serial_for_url`; Produkt, Warteschlange und Sicherheitsvertrag sehen
+unverändert einen seriellen Anschluss. Nur dieses Schema ist erlaubt (kein
+`loop://`, `spy://`, `alt://`, `file://`, `rfc2217://` …), HOST ist eine
+IPv4-Adresse, eine IPv6-Adresse in eckigen Klammern oder ein Hostname, der Port
+ist Pflicht, Anmeldedaten, Pfad, Optionen und Zonenkennungen sind nicht
+erlaubt. Ungültiges beendet Worker, Webdienst und CLI beim Start mit einer
+deutschen Meldung (Exit-Code 2).
+
+**Zielrichtlinie:** nur Loopback, private, verbindungslokale und andere nicht
+öffentliche Adressen. Hostnamen werden bei jedem Verbindungsaufbau aufgelöst,
+jede aufgelöste Adresse wird geprüft und nur zu einer geprüften Adresse
+verbunden. Öffentlich routbare Ziele nur mit
+`OPEN_DACHS_SERIAL_ALLOW_ROUTABLE_HOST=1` – davon wird abgeraten.
+
+**Was das Produkt nicht tut:** Es stellt keine Baudrate und keine Rahmung ein
+(19200 Baud, 8N1 liegt auf der Brücke), nutzt das exklusive Gerätesperr-Flag
+nicht und öffnet keine zweite Verbindung; `open-dachs doctor` prüft bei einer
+URL nur Syntax und Richtlinie und verbindet sich nie (nur der Worker ist
+Client der Brücke). Status und `ping` zeigen `transport_kind` (`device` oder
+`socket`) ohne Adresse; `/healthz` ist unverändert.
+
+**Verbindungsaufbau:** TCP mit 5 s Zeitlimit, `TCP_NODELAY`, TCP-Keepalive
+(30 s Ruhe, 10 s Abstand, 3 Versuche). Danach wartet der Worker bis zu 0,5 s
+Stille ab und verwirft dabei **alles**, was die Brücke aus ihrem Puffer
+ausliefert (hartes Maximum 2 s; sendet die Brücke dauernd, wird die
+Verbindung verweigert). Erst danach beginnt der normale Betrieb mit der
+bestehenden Prüfung auf anstehende Eingaben.
+
+**Zeitverhalten:** Der Antwort-Zeitlimit `OPEN_DACHS_TIMEOUT` (Standard 0,9 s)
+gilt je Austausch. Der Monitorzyklus von 0,75 s umfasst etwa zwölf Austausche;
+WLAN-Schwankungen von einigen Dutzend Millisekunden je Telegramm verlängern den
+Zyklus spürbar, ein Stillstand über dem Zeitlimit führt zu `ack_timeout` oder
+`data_timeout` und zur dauerhaften Sperre (siehe unten). Kabelgebundenes
+Ethernet ist WLAN vorzuziehen. Das Zeitlimit nicht blind erhöhen.
+
+**Beispielkonfigurationen der Brückenseite (Beispiel, nicht verifiziert):**
+
+```text
+# Tasmota-Konsole (Beispiel, nicht verifiziert)
+TCPBaudRate 19200
+TCPConfig 8N1
+TCPStart 2323
+
+# ser2net (Beispiel, nicht verifiziert)
+2323:raw:0:/dev/ttyUSB0:19200 8DATABITS NONE 1STOPBIT
+```
+
+Signalpolarität, optische Ausrichtung und das tatsächliche Antwortverhalten am
+echten MSR2 sind damit nicht geklärt. Nur **ein** Client darf sich mit der
+Brücke verbinden; läuft ein zweiter (Handy-App, Testwerkzeug), laufen
+Telegramme durcheinander und der Worker sperrt dauerhaft.
+
+**Wiederherstellung nach Verbindungsverlust:** Siehe nächster Abschnitt. Mit
+`OPEN_DACHS_SERIAL_RECONNECT_MAX_PER_DAY=0` gilt das rein dauerhafte Verhalten
+(wie beim Abziehen eines USB-Kabels): Verlust → Sperre → bewusster Neustart von
+`open-dachs-manager-serial.service`.
+
+## Wiederherstellung nach Verbindungsverlust
+
+Der Serialworker stellt den Anschluss nach einem Verlust unter engen
+Bedingungen selbst wieder her. Das gilt seit dieser Änderung für **alle**
+Anschlussarten (USB-Gerät und Netzwerk-Brücke) und ändert damit das Verhalten
+bestehender USB-Anlagen; es sollte zunächst beobachtet werden (Journal und
+Statusfelder) und lässt sich mit `0` abschalten. Es ist ausschließlich mit
+Software-Testgegenstellen geprüft, nicht an echter Hardware.
+
+**Konfiguration** (Umgebungsdatei `/etc/open-dachs-manager/open-dachs-manager.env`
+oder Option `--reconnect-max-per-day`):
+
+| Einstellung | Standard | Wirkung |
+|---|---|---|
+| `OPEN_DACHS_SERIAL_RECONNECT_MAX_PER_DAY` | `3` | Verlustereignisse je gleitenden 24 h, in denen wiederverbunden werden darf. `0` = aus (alt: dauerhafte Sperre). Höchstens `10`; ungültig → Startfehler. |
+| `OPEN_DACHS_SERIAL_USB_RESET` | aus | `1` aktiviert Stufe 2 (USB-Adapter-Reset, nur Geräte-Pfade). |
+| `OPEN_DACHS_WEB_DATA_DIR` | `/var/lib/open-dachs-manager` | Ort der Zustandsdatei `serial_reconnect_state.json`. |
+
+**Berechtigte Auslöser** sind Verbindungs-/Geräteverlust (`read_failed`,
+`write_failed`) und – nur bei rein lesender Operation – `ack_timeout`,
+`data_timeout`, `partial_write`. Alle protokollseitigen Sperren (`noise`,
+`bad_crc`, `unexpected_ack`, `negative_ack`, `partial_ack`, `unsolicited_data`,
+`duplicate_device_seq`, `pending_input`, `trailing_input`, `sync_not_positive`,
+`ack_write_failed`) bleiben dauerhaft gesperrt. Die vollständige
+Entscheidungstabelle steht im [Sicherheitsmodell](SAFETY.md#wiederherstellung-nach-verbindungsverlust).
+
+**Ablauf bei rein lesendem Verlust:** Eine Einheit des Budgets wird
+verbraucht und gespeichert (auch über Neustarts). Der Anschluss wird hart
+geschlossen und in höchstens drei Versuchen mit Wartezeiten von 2 s, 5 s und
+10 s neu geöffnet, danach wartet der Worker auf eine lange Stille (mindestens
+2 s, höchstens 6 s) und verwirft dabei alles. Der Zustand (Paketzähler,
+Sequenzgedächtnis, Puffer) beginnt neu. Der Client, dessen Anfrage den Verlust
+bemerkt hat, bekommt trotzdem einen Fehler; nichts wird wiederholt. Während der
+Wiederherstellung warten andere Clients in der Warteschlange (im ungünstigsten
+Fall rund eine Minute, bei USB-Geräten bis etwa 70 s, zuzüglich der lesenden
+Zustandsaufnahme; die Standardwartezeit der Clients beträgt 120 s).
+
+**Ablauf bei Verlust während Schreiben/Anmelden/Abmelden:** wie oben, danach
+sendet der Worker genau den im Lease registrierten Abmelde-Rahmen einmal und
+liest eine feste Liste lesend aus (Block 22 und 24, RAM `0x0ea1`, `0x1b5a` und
+den Laufzeitzähler `0x0f0e`). Der betroffene Client erhält einen strukturierten
+Fehler (`ConnectionLostDuringOperation`) mit `outcome="unknown"`,
+`reconnected`, `privilege_cleanup` (`confirmed`/`failed`/`not_needed`),
+`state_snapshot` (nur ganze Zahlen) und `action_repeated=false`. Die Handlung
+wird **nie** wiederholt, es gibt keine neue Anmeldung; die Zustandsaufnahme
+beweist nicht, ob der Schreibbefehl angekommen ist. Im Web erscheint das als
+`recovery` im Prüfprotokoll der unklaren Aktion (Entstören und Dachs Ein/Aus);
+für die übrigen Schreibpfade ist das Anhängen an das Prüfprotokoll Folgearbeit –
+der Fehler selbst wird überall durchgereicht. Neu anstoßen muss der Bediener
+bewusst (neue Vorschau/neuer Token).
+
+**Geräte-Pfade (USB), Stufe 1** (immer): Anschluss hart schließen, ca. 1 s
+Pause, Ein- und Ausgabepuffer verwerfen, bis zu ca. 10 s warten, bis der
+Gerätepfad (wieder) als Zeichengerät existiert, wieder öffnen (`exclusive`
+wie bisher), lange Stille abwarten. **Stufe 2** (optional, aus):
+`OPEN_DACHS_SERIAL_USB_RESET=1` löst vor dem Wiederöffnen genau einmal je
+Verlustereignis `USBDEVFS_RESET` für den USB-Adapter aus (Bus und Gerät aus
+`/sys`, Aufruf auf `/dev/bus/usb/BBB/DDD`; kein Shell-Aufruf, kein `unbind`,
+kein Hilfsprogramm). Der Reset betrifft nur den USB-Adapter, nie den Regler.
+Fehlen die Rechte, steht „USB-Reset nicht möglich (Rechte)“ im Journal und der
+Worker macht mit Stufe 1 weiter. Der Installer richtet keine Rechte ein. Wer
+Stufe 2 nutzen will, kann eine udev-Regel nur für sein Adapter-Paar anlegen
+(Beispiel, an die eigene Anlage anpassen; Vendor-/Produktnummer mit `lsusb`
+prüfen, `open-dachs` ist die Gruppe des Dienstbenutzers):
+
+```text
+# /etc/udev/rules.d/90-open-dachs-usb-reset.rules (Beispiel, nicht verifiziert)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0403", ATTR{idProduct}=="6001", GROUP="open-dachs", MODE="0660"
+```
+
+**Statusfelder** (`open-dachs doctor --json`, Worker-`ping`):
+`network_reconnects_24h`, `reconnect_budget_remaining`, `last_reconnect_at`
+(Unix-Zeit), `last_reconnect_reason` (`link_lost` oder `timeout`),
+`transport_kind`, `origin_reason.reconnect` (`pending`, `budget_exhausted`,
+`state_unusable`, `attempts_failed`, `cleanup_unconfirmed`, `snapshot_failed`,
+`snapshot_incomplete`, `refused_write_or_auth`). Jede Wiederherstellung steht
+als Warnung im Journal (Kategorie und verbleibendes Budget, nie Adresse,
+Nutzdaten oder PW4).
+
+**Nach erschöpftem Budget oder fehlgeschlagener Wiederherstellung:** Der Worker
+bleibt gesperrt und meldet z. B. „Verbindung zum seriellen Anschluss 3× in 24 h
+verloren – automatische Wiederverbindung gesperrt, manuelle Prüfung/Worker-Neustart
+nötig“; die Weboberfläche zeigt die serielle Verbindung als gestört,
+`/healthz?deep=1` bleibt bei einer Sperre bei 503. Ursache prüfen (Kabel,
+Adapter, Brücke, WLAN, Stromversorgung), dann bewusst
+`sudo systemctl restart open-dachs-manager-serial.service`. **Der Neustart
+setzt das Budget nicht zurück**, damit eine Neustartschleife es nicht umgeht.
+Zum bewussten Zurücksetzen den Worker stoppen, die Zustandsdatei löschen und
+wieder starten:
+
+```bash
+sudo systemctl stop open-dachs-manager-serial.service
+sudo rm /var/lib/open-dachs-manager/serial_reconnect_state.json
+sudo systemctl start open-dachs-manager-serial.service
+```
+
+Eine unlesbare Zustandsdatei wird nie stillschweigend repariert: das Budget
+gilt dann als erschöpft (Meldung „Zustandsdatei unlesbar“) und die Sperre
+bleibt; erst Prüfen oder Löschen der Datei bei gestopptem Worker hebt das auf.
+
 ## Direkter serieller Notbetrieb
 
 Der direkte Modus umgeht die Warteschlange und darf niemals gleichzeitig mit

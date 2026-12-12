@@ -18,7 +18,8 @@ readonly ODM_LEGACY_WEB_SERVICE="dachs-v3-web.service"
 readonly ODM_LEGACY_DATA_DIR="/var/lib/dachs-v3-web"
 
 ODM_PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ODM_SERIAL_PORT=""
+ODM_SERIAL_PORT="${ODM_SERIAL_PORT:-}"
+ODM_SERIAL_IS_URL=0
 ODM_WEB_HOST="0.0.0.0"
 ODM_WEB_PORT="8084"
 ODM_BASE_PATH=""
@@ -34,7 +35,9 @@ Aufruf:
   sudo ./install.sh [Optionen]
 
 Optionen:
-  --serial-port PFAD  Serielles Gerät; ohne Angabe automatische Erkennung
+  --serial-port PFAD  Serielles Gerät; ohne Angabe automatische Erkennung.
+                      Experimentell auch socket://HOST:PORT (Netzwerk-Brücke,
+                      nicht an echter Hardware geprüft); ebenso über ODM_SERIAL_PORT
   --web-host ADRESSE  Bind-Adresse (Standard: 0.0.0.0)
   --web-port PORT     HTTP-Port (Standard: 8084)
   --base-path PFAD    URL-Präfix, zum Beispiel /dachs (Standard: kein Präfix)
@@ -158,7 +161,29 @@ import sys
 raise SystemExit(0 if sys.version_info >= (3, 11) else 1)
 PY
 
-if [[ -z "$ODM_SERIAL_PORT" && -d /dev/serial/by-id ]]; then
+if [[ "$ODM_SERIAL_PORT" == *"://"* ]]; then
+  # Same rules as the product (src/open_dachs_manager/serial_port.py, stdlib only):
+  # only socket://HOST:PORT, no query/userinfo, private or link-local targets.
+  ODM_SERIAL_PORT="$(python3 -I - "$ODM_PROJECT_DIR/src/open_dachs_manager/serial_port.py" "$ODM_SERIAL_PORT" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("odm_serial_port", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules["odm_serial_port"] = module
+spec.loader.exec_module(module)
+try:
+    port = module.parse_serial_port(sys.argv[2])
+except module.SerialPortError as exc:
+    print(f"ungültiger serieller Anschluss: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+print(port.value)
+PY
+)" || die "serieller Netzwerk-Anschluss ist nicht zulässig (erlaubt: socket://HOST:PORT im privaten Netz)"
+  ODM_SERIAL_IS_URL=1
+fi
+
+if ((ODM_SERIAL_IS_URL == 0)) && [[ -z "$ODM_SERIAL_PORT" && -d /dev/serial/by-id ]]; then
   while IFS= read -r candidate; do
     ODM_SERIAL_PORT="$candidate"
     break
@@ -172,7 +197,7 @@ if [[ -z "$ODM_SERIAL_PORT" ]]; then
 fi
 [[ "$ODM_SERIAL_PORT" != *[[:space:]\"\']* ]] || die "serieller Gerätepfad enthält nicht unterstützte Zeichen"
 
-if ((ODM_NO_START == 0)) && [[ ! -e "$ODM_SERIAL_PORT" ]]; then
+if ((ODM_NO_START == 0 && ODM_SERIAL_IS_URL == 0)) && [[ ! -e "$ODM_SERIAL_PORT" ]]; then
   die "serielles Gerät nicht gefunden: $ODM_SERIAL_PORT (anschließen, --serial-port angeben oder --no-start verwenden)"
 fi
 
@@ -197,11 +222,11 @@ if [[ -n "$ODM_CALLER" && "$ODM_CALLER" != "root" ]] && getent passwd "$ODM_CALL
 fi
 
 for device_group in dialout plugdev; do
-  if getent group "$device_group" >/dev/null; then
+  if ((ODM_SERIAL_IS_URL == 0)) && getent group "$device_group" >/dev/null; then
     usermod -a -G "$device_group" "$ODM_SERVICE_USER"
   fi
 done
-if [[ -e "$ODM_SERIAL_PORT" ]]; then
+if ((ODM_SERIAL_IS_URL == 0)) && [[ -e "$ODM_SERIAL_PORT" ]]; then
   ODM_DEVICE_GROUP="$(stat -Lc '%G' "$ODM_SERIAL_PORT")"
   if [[ "$ODM_DEVICE_GROUP" != "UNKNOWN" ]] && getent group "$ODM_DEVICE_GROUP" >/dev/null; then
     usermod -a -G "$ODM_DEVICE_GROUP" "$ODM_SERVICE_USER"
@@ -361,6 +386,9 @@ if [[ -f "$ODM_CONFIG_FILE" ]]; then
 fi
 {
   printf 'OPEN_DACHS_SERIAL_PORT=%s\n' "$ODM_SERIAL_PORT"
+  if ((ODM_SERIAL_IS_URL == 1)) && [[ "${OPEN_DACHS_SERIAL_ALLOW_ROUTABLE_HOST:-}" == "1" ]]; then
+    printf 'OPEN_DACHS_SERIAL_ALLOW_ROUTABLE_HOST=1\n'
+  fi
   printf 'OPEN_DACHS_SERIAL_SOCKET=/run/open-dachs-manager/serial.sock\n'
   printf 'OPEN_DACHS_BAUD=19200\n'
   printf 'OPEN_DACHS_WEB_HOST=%s\n' "$ODM_WEB_HOST"
@@ -418,10 +446,10 @@ if ((ODM_REPLACE_LEGACY)); then
 fi
 
 ODM_RESOLVED_SERIAL="$ODM_SERIAL_PORT"
-if [[ -e "$ODM_SERIAL_PORT" ]]; then
+if ((ODM_SERIAL_IS_URL == 0)) && [[ -e "$ODM_SERIAL_PORT" ]]; then
   ODM_RESOLVED_SERIAL="$(readlink -f -- "$ODM_SERIAL_PORT")"
 fi
-if command -v fuser >/dev/null 2>&1 && fuser "$ODM_RESOLVED_SERIAL" >/dev/null 2>&1; then
+if ((ODM_SERIAL_IS_URL == 0)) && command -v fuser >/dev/null 2>&1 && fuser "$ODM_RESOLVED_SERIAL" >/dev/null 2>&1; then
   fuser -v "$ODM_RESOLVED_SERIAL" >&2 || true
   die "das serielle Gerät wird noch von einem anderen Prozess verwendet"
 fi

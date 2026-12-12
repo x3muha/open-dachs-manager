@@ -25,7 +25,7 @@ jobs:
           python - <<'PY'
           import json,os,pathlib,re
           tag=os.environ["GITHUB_REF_NAME"]
-          assert re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)",tag)
+          assert re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:(?:b|rc)[1-9]\d*)?",tag)
           ns={}; exec(pathlib.Path("src/open_dachs_manager/__init__.py").read_text(),ns)
           version=ns["__version__"]; assert tag=="v"+version
           metadata=json.loads(pathlib.Path("release-metadata.json").read_text())
@@ -106,13 +106,16 @@ jobs:
           set -euo pipefail
           test -n "$ODM_RELEASE_SIGNING_KEY"
           tag="$GITHUB_REF_NAME"; version="$(printf %s "$tag" | cut -c2-)"
+          # Test versions (vX.Y.ZbN / vX.Y.ZrcN) are published as GitHub prereleases;
+          # the updater only reads releases/latest and never offers them.
+          if [[ "$version" =~ (b|rc)[0-9]+$ ]]; then prerelease=true; else prerelease=false; fi
           test "$(git rev-list -n1 "$tag")" = "$GITHUB_SHA"
           wheel="dist/open_dachs_manager-$version-py3-none-any.whl"; test -f "$wheel"
-          release_json="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="Open Dachs Manager $version" -F draft=true -F prerelease=false -F generate_release_notes=true)"
+          release_json="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="Open Dachs Manager $version" -F draft=true -F prerelease="$prerelease" -F generate_release_notes=true)"
           release_id="$(python -c 'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$release_json")"
           gh release upload "$tag" "$wheel"
-          published_json="$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -F prerelease=false)"
-          export tag version release_id GITHUB_SHA
+          published_json="$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -F prerelease="$prerelease")"
+          export tag version release_id prerelease GITHUB_SHA
           export wheel_size="$(stat -c %s "$wheel")" wheel_sha="$(sha256sum "$wheel" | cut -d' ' -f1)"
           export published_at="$(python -c 'import json,sys; print(json.load(sys.stdin)["published_at"])' <<<"$published_json")"
           python - <<'PY'
@@ -136,7 +139,7 @@ jobs:
           import json,os,pathlib
           release=json.loads(pathlib.Path("/tmp/release.json").read_text())
           assert release["tag_name"]==os.environ["tag"] and release["target_commitish"]==os.environ["GITHUB_SHA"]
-          assert release["draft"] is False and release["prerelease"] is False and release["published_at"]==os.environ["published_at"]
+          assert release["draft"] is False and release["prerelease"] is (os.environ["prerelease"]=="true") and release["published_at"]==os.environ["published_at"]
           expected={f"open_dachs_manager-{os.environ['version']}-py3-none-any.whl","open_dachs_update_manifest.json","open_dachs_update_manifest.sig"}
           assets=release["assets"]; assert len(assets)==3 and {a["name"] for a in assets}==expected
           PY

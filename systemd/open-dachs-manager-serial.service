@@ -17,7 +17,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/run/open-dachs-manager
+ReadWritePaths=/run/open-dachs-manager /var/lib/open-dachs-manager
 
 [Install]
 WantedBy=multi-user.target

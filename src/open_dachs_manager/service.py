@@ -33,6 +33,7 @@ from .network_protection import (
     network_protection_name,
     network_protection_payload_length,
 )
+from .serial_port import parse_serial_port
 from .serial_worker import SerialWorkerSession
 from .sc123_limit import (
     SC123_LIMIT_CAPABILITY_BLOCK,
@@ -399,6 +400,7 @@ class DachsService:
                  serial_socket: str | Path | None = None, queue_timeout: float = 120.0,
                  readback_attempts: int = 4, readback_delay: float = 0.2):
         self.port = port
+        self.port_spec = parse_serial_port(port)
         self.baud = baud
         self.timeout = timeout
         self.pack = pack
@@ -866,7 +868,7 @@ class DachsService:
                 "revision": self.pack.pack_rev,
             },
             "created_utc": datetime.now(timezone.utc).isoformat(),
-            "port": self.port,
+            "port": self.port_spec.label,
             "baud": self.baud,
             "requested_blocks": len(targets),
             "successful_blocks": sum(bool(item.get("ok")) for item in records),
@@ -1047,7 +1049,7 @@ class DachsService:
                 "created_by": _short_text(created_by, "maintenance_archive.created_by", 128),
             },
             "created_utc": datetime.now(timezone.utc).isoformat(),
-            "port": self.port,
+            "port": self.port_spec.label,
             "baud": self.baud,
             "requested_blocks": len(BACKUP_TARGETS),
             "successful_blocks": sum(bool(record["ok"]) for record in records),

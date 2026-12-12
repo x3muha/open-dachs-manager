@@ -37,7 +37,7 @@ MANIFEST_SCHEMA = "open-dachs-release/v1"
 SETTINGS_SCHEMA = "open-dachs-update-settings/v1"
 STATE_SCHEMA = "open-dachs-update-state/v1"
 REQUEST_SCHEMA = "open-dachs-update-request/v1"
-HELPER_VERSION = "1.1.0"
+HELPER_VERSION = "1.2.0"
 UPDATE_DB_SCHEMA = 1
 DEPENDENCY_FINGERPRINT = hashlib.sha256(b"pyserial>=3.5\nreportlab>=4.2\n").hexdigest()
 TAG_RE = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")

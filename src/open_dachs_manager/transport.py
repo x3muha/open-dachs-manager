@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import socket
 import time
 import math
+
+from .serial_port import SerialPortError, SerialPortSpec, parse_serial_port, resolve_bridge_addresses
 
 try:
     import serial
@@ -18,6 +21,19 @@ class ProtocolError(ValueError):
 
 class TransportError(RuntimeError):
     """Serial transport could not be opened or used."""
+
+
+class ConnectionLostDuringOperation(TransportError):
+    """The link was lost during a write/auth/cleanup operation.
+
+    The worker re-connected (or tried to) and read the controller state, but it
+    never repeats the action: ``outcome`` stays "unknown" and the caller decides.
+    ``recovery`` carries small integer-only facts (no payloads, PW4 or hosts).
+    """
+
+    def __init__(self, message: str, recovery: dict | None = None):
+        super().__init__(message)
+        self.recovery = dict(recovery or {})
 
 
 def crc16_msr(data: bytes) -> int:
@@ -150,6 +166,22 @@ def parse_frame(raw: bytes) -> Frame:
     return Frame("data", (raw[3] >> 4) & 0x0F, raw, payload=raw[5:-2])
 
 
+def _tune_network_socket(port) -> None:
+    """Best effort: low latency and dead-peer detection on the bridge socket."""
+    sock = getattr(port, "_socket", None)  # pyserial socket:// handler (3.5)
+    if sock is None:
+        return
+    options = [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1), (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+        if hasattr(socket, name):
+            options.append((socket.IPPROTO_TCP, getattr(socket, name), value))
+    for level, option, value in options:
+        try:
+            sock.setsockopt(level, option, value)
+        except OSError:
+            pass
+
+
 def _pop_complete_frame(buffer: bytearray) -> bytes | None:
     while buffer and buffer[0] not in (0x02, 0x06, 0x15):
         del buffer[0]
@@ -171,15 +203,26 @@ def _pop_complete_frame(buffer: bytearray) -> bytes | None:
     return bytes(buffer[:total])
 
 
+# Network bridges (socket://) may hand out UART bytes they buffered before we
+# connected.  After connecting, wait for this much silence (hard maximum
+# below) and discard everything that arrives.
+NETWORK_QUIET_SECONDS = 0.5
+NETWORK_SETTLE_MAX_SECONDS = 2.0
+
+
 class SerialSession:
     """Exclusive serial owner with checked frame parsing and packet handling."""
 
     def __init__(self, port: str = "/dev/ttyUSB0", baud: int = 19200, read_timeout: float = 0.02):
         if not math.isfinite(read_timeout) or read_timeout <= 0:
             raise ValueError("serial read timeout must be greater than zero")
+        self.spec: SerialPortSpec = parse_serial_port(port)
         self.port = port
         self.baud = baud
         self.read_timeout = read_timeout
+        # Network bridges only: silence required after connect (None = module default).
+        self.settle_quiet: float | None = None
+        self.settle_max: float | None = None
         self._serial = None
         self._buffer = bytearray()
         self._next_packet = 0
@@ -196,25 +239,115 @@ class SerialSession:
     def __enter__(self) -> "SerialSession":
         if serial is None:
             raise TransportError("pyserial is not installed")
+        if self.spec.is_network:
+            self._serial = self._open_network()
+        else:
+            self._serial = self._open_device()
+            if self.settle_quiet is not None:  # re-open after a loss only; first open unchanged
+                self._settle_device(self._serial)
+        self._buffer.clear()
+        self._next_packet = 0
+        return self
+
+    def _open_device(self):
         kwargs = dict(port=self.port, baudrate=self.baud, bytesize=8, parity="N", stopbits=1, timeout=self.read_timeout, write_timeout=1.0)
         try:
-            self._serial = serial.Serial(exclusive=True, **kwargs)
+            return serial.Serial(exclusive=True, **kwargs)
         except TypeError:  # pragma: no cover - old pyserial fallback
             try:
-                self._serial = serial.Serial(**kwargs)
+                return serial.Serial(**kwargs)
             except Exception as exc:
                 raise TransportError(f"cannot open serial port {self.port}: {exc}") from exc
         except Exception as exc:
             raise TransportError(f"cannot open serial port {self.port}: {exc}") from exc
-        self._buffer.clear()
-        self._next_packet = 0
-        return self
+
+    def _open_network(self):
+        """Open a ``socket://`` bridge as an ordinary pyserial port.
+
+        Baud rate and framing live on the bridge; pyserial ignores them for
+        sockets and they are deliberately not passed.  There is no automatic
+        reconnect: a lost connection latches like a pulled USB cable.
+        """
+        try:
+            addresses = resolve_bridge_addresses(self.spec)
+        except SerialPortError as exc:
+            raise TransportError(f"cannot open network serial {self.spec.value}: {exc}") from exc
+        port = None
+        failure: Exception | None = None
+        for address in addresses:
+            try:
+                port = serial.serial_for_url(
+                    self.spec.url_for(address), timeout=self.read_timeout, write_timeout=1.0
+                )
+                break
+            except Exception as exc:
+                failure = exc
+        if port is None:
+            raise TransportError(f"cannot connect to network serial {self.spec.value}: {failure}") from failure
+        try:
+            _tune_network_socket(port)
+            self._discard_connect_burst(port)
+        except BaseException:
+            try:
+                port.close()
+            except Exception:
+                pass
+            raise
+        return port
+
+    def _settle_device(self, port) -> None:
+        try:
+            port.reset_input_buffer()
+            port.reset_output_buffer()
+            self._discard_connect_burst(port)
+        except BaseException as exc:
+            try:
+                port.close()
+            except Exception:
+                pass
+            if isinstance(exc, (TransportError, KeyboardInterrupt, SystemExit)):
+                raise
+            raise TransportError(f"serial device failed while settling after re-open: {exc}") from exc
+
+    def _discard_connect_burst(self, port) -> None:
+        quiet = NETWORK_QUIET_SECONDS if self.settle_quiet is None else self.settle_quiet
+        maximum = NETWORK_SETTLE_MAX_SECONDS if self.settle_max is None else self.settle_max
+        started = time.monotonic()
+        quiet_since = started
+        while time.monotonic() - quiet_since < quiet:
+            if time.monotonic() - started >= maximum:
+                raise TransportError("serial line keeps sending after (re)connect; refusing")
+            try:
+                chunk = port.read(512)
+            except Exception as exc:
+                raise TransportError(f"serial line failed right after (re)connect: {exc}") from exc
+            if chunk:
+                quiet_since = time.monotonic()
 
     def __exit__(self, exc_type, exc, tb):
         if self._serial is not None:
             self._serial.close()
         self._serial = None
         self._buffer.clear()
+
+    def _raise_if_link_lost(self) -> None:
+        """Network bridge: a closed/reset connection also reads as "input waiting".
+
+        Tell the end of the connection apart from real stray bytes, so a lost
+        link is reported as ``read_failed`` (like a pulled USB cable) and not
+        as unexplained pending input.  Real bytes still take the old path.
+        """
+        if not self.spec.is_network or self._buffer or not getattr(self._serial, "in_waiting", 0):
+            return
+        sock = getattr(self._serial, "_socket", None)
+        try:
+            lost = sock is not None and sock.recv(1, socket.MSG_PEEK) == b""
+        except BlockingIOError:
+            lost = False
+        except OSError:
+            lost = True
+        if lost:
+            self._fail_uncertain("read_failed", "network serial connection lost; outcome uncertain")
 
     def next_packet(self) -> int:
         """Reserve the next packet number for a service exchange."""
@@ -258,6 +391,7 @@ class SerialSession:
             self._last_sync_packet[expected_source] = packet
         tx = encode_data(payload, packet, dst=expected_source)
         # Flushing cannot prove that a same-CPU reply is not still in flight.
+        self._raise_if_link_lost()
         if self._buffer or getattr(self._serial, "in_waiting", 0):
             self._mark_uncertain("pending_input")
             if not cleanup:
@@ -336,6 +470,7 @@ class SerialSession:
                     self._device_packets[expected_source] = frame.packet
                     data = frame
             if data is not None or (ack is not None and not payload):
+                self._raise_if_link_lost()
                 if self._buffer or getattr(self._serial, "in_waiting", 0):
                     self._fail_uncertain("trailing_input", "trailing serial input; correspondence uncertain")
                 break
